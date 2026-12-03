@@ -1,0 +1,6 @@
+{
+  "name": "CourseX",
+  "description": "Learn Skills. Build Your Future. Upgrade your career with structured video courses on CourseX.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

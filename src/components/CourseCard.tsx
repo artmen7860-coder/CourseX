@@ -1,0 +1,111 @@
+import React, { useState } from 'react';
+import { ArrowRight, BookOpen, CheckCircle2, Clock } from 'lucide-react';
+import { formatDuration, formatInr } from '../lib/courseRules';
+import type { CourseSummary } from '../types/coursex';
+import { useAuth } from '../context/AuthContext';
+
+export function CourseCard({ course }: { course: CourseSummary }) {
+  const { navigate } = useAuth();
+  const [imgFailed, setImgFailed] = useState(false);
+
+  const openDetails = (e: React.MouseEvent) => {
+    e.preventDefault();
+    navigate(`/courses/${course.slug}`);
+  };
+
+  const handlePrimaryAction = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (course.enrolled) {
+      navigate(`/learn/${course.slug}`);
+    } else {
+      navigate(`/checkout/${course.slug}`);
+    }
+  };
+
+  return (
+    <article className="group flex flex-col overflow-hidden rounded-xl border border-white/10 bg-[#0B1120] transition-transform duration-200 hover:-translate-y-0.5 hover:border-[#7C3AED]/50">
+      <a
+        href={`/courses/${course.slug}`}
+        onClick={openDetails}
+        className="relative aspect-[4/3] w-full overflow-hidden bg-[#0F172A] block"
+      >
+        {!imgFailed && course.thumbnail_url ? (
+          <img
+            src={course.thumbnail_url}
+            alt={course.title}
+            referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
+            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+          />
+        ) : (
+          <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-[#0B1124] via-[#131B36] to-[#1E133A] p-6 text-center">
+            <BookOpen className="h-10 w-10 text-[#A855F7] mb-2" />
+            <span className="text-sm font-semibold text-slate-200 line-clamp-2">{course.title}</span>
+          </div>
+        )}
+      </a>
+
+      <div className="flex flex-1 flex-col p-5">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+          <span className="font-medium text-[#38BDF8]">{course.category}</span>
+          <span aria-hidden="true">·</span>
+          <span>{course.level}</span>
+          <span aria-hidden="true">·</span>
+          <span className="tabular-nums">{course.lesson_count} Lessons</span>
+        </div>
+
+        <h3 className="mt-2.5 font-display text-lg font-bold leading-snug text-white">
+          <a
+            href={`/courses/${course.slug}`}
+            onClick={openDetails}
+            className="hover:text-[#A855F7] transition-colors"
+          >
+            {course.title}
+          </a>
+        </h3>
+
+        <p className="mt-2 line-clamp-2 text-sm leading-relaxed text-slate-300">
+          {course.subtitle || course.description}
+        </p>
+
+        <div className="mt-4 flex items-center justify-between text-xs text-slate-400">
+          <span>Instructor: <strong className="font-medium text-slate-200">{course.instructor_name}</strong></span>
+          <span className="inline-flex items-center gap-1 tabular-nums">
+            <Clock className="h-3.5 w-3.5 text-slate-400" />
+            {formatDuration(course.total_duration_seconds)}
+          </span>
+        </div>
+
+        <div className="mt-5 flex items-center justify-between gap-3 border-t border-white/10 pt-4">
+          <div className="flex flex-col">
+            <span className="text-xs text-slate-400">Course Fee</span>
+            <span className="font-mono text-xl font-bold text-white tabular-nums">
+              {formatInr(course.price_inr)}
+            </span>
+          </div>
+
+          {course.enrolled ? (
+            <button
+              type="button"
+              onClick={handlePrimaryAction}
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-emerald-600/20 border border-emerald-500/40 px-4 py-2 text-sm font-semibold text-emerald-300 transition-colors hover:bg-emerald-600/30"
+            >
+              <CheckCircle2 className="h-4 w-4" />
+              Watch Course
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handlePrimaryAction}
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-[#7C3AED] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#6D28D9]"
+            >
+              Buy Now
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+}
