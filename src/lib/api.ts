@@ -50,3 +50,61 @@ export async function apiRequest<T>(
 
   return data as T;
 }
+
+export function uploadFormDataWithProgress<T>(
+  path: string,
+  method: 'POST' | 'PUT',
+  formData: FormData,
+  onProgress?: (percent: number) => void,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, path);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'CourseX');
+    if (inMemoryToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${inMemoryToken}`);
+    }
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) {
+        const pct = Math.min(100, Math.max(0, Math.round((event.loaded / event.total) * 100)));
+        onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      let parsed: unknown = null;
+      if (xhr.responseText) {
+        try {
+          parsed = JSON.parse(xhr.responseText);
+        } catch {
+          parsed = { error: xhr.responseText };
+        }
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(parsed as T);
+      } else {
+        const msg =
+          parsed &&
+          typeof parsed === 'object' &&
+          'error' in parsed &&
+          typeof (parsed as { error: unknown }).error === 'string'
+            ? (parsed as { error: string }).error
+            : `Upload failed (${xhr.status})`;
+        reject(new Error(msg));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading file. Please check your connection and retry.'));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error('Upload was cancelled.'));
+    };
+
+    xhr.send(formData);
+  });
+}
+

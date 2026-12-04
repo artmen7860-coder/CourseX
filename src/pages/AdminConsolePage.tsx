@@ -330,6 +330,87 @@ export function AdminConsolePage({ activeTab }: { activeTab: AdminTab }) {
 
               <div className="rounded-xl border border-white/10 bg-[#0B1120] p-6">
                 <div className="flex items-center justify-between border-b border-white/10 pb-3 mb-4">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-white">
+                      Course Sales &amp; Video Readiness
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Approved UPI sales per course and lesson MP4 upload status.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/admin/videos')}
+                    className="text-xs font-semibold text-[#38BDF8] hover:text-white"
+                  >
+                    Upload Course Videos
+                  </button>
+                </div>
+
+                {courses.length === 0 ? (
+                  <p className="text-sm text-slate-400">No courses created yet.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-white/10 text-xs text-slate-400">
+                          <th className="py-2 pr-4 font-medium">Course</th>
+                          <th className="py-2 pr-4 font-medium">Track</th>
+                          <th className="py-2 pr-4 font-medium">Videos</th>
+                          <th className="py-2 pr-4 font-medium text-right">Sales</th>
+                          <th className="py-2 pr-4 font-medium text-right">Revenue</th>
+                          <th className="py-2 pl-4 font-medium">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {courses.map((c) => {
+                          const readyCount = c.ready_lesson_count ?? c.lesson_count;
+                          const allReady = c.lesson_count > 0 && readyCount === c.lesson_count;
+                          return (
+                            <tr key={c.id}>
+                              <td className="py-3 pr-4 font-medium text-white">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedCourseId(c.id);
+                                    navigate('/admin/videos');
+                                  }}
+                                  className="text-left hover:text-[#A855F7] transition-colors"
+                                >
+                                  {c.title}
+                                </button>
+                              </td>
+                              <td className="py-3 pr-4 text-xs text-slate-300">
+                                {c.category}
+                                {c.language ? ` · ${c.language}` : ''}
+                              </td>
+                              <td className="py-3 pr-4 font-mono text-xs tabular-nums">
+                                <span className={allReady ? 'text-emerald-400' : 'text-amber-300'}>
+                                  {readyCount}/{c.lesson_count} Ready
+                                </span>
+                              </td>
+                              <td className="py-3 pr-4 text-right font-mono text-slate-200 tabular-nums">
+                                {c.sales_count ?? 0}
+                              </td>
+                              <td className="py-3 pr-4 text-right font-mono text-white tabular-nums">
+                                {formatInr(c.sales_revenue_inr ?? 0)}
+                              </td>
+                              <td className="py-3 pl-4 text-xs font-semibold">
+                                <span className={c.is_published ? 'text-emerald-400' : 'text-amber-300'}>
+                                  {c.is_published ? 'Published' : 'Draft'}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-[#0B1120] p-6">
+                <div className="flex items-center justify-between border-b border-white/10 pb-3 mb-4">
                   <h2 className="font-display text-base font-bold text-white">Recent Payment Requests</h2>
                   <button
                     type="button"

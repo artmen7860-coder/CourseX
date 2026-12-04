@@ -146,3 +146,178 @@ export function deriveLessonTitleFromFilename(filename: string, orderNumber = 1)
   return /^\d+[\.\-\s]/.test(capitalized) ? capitalized : `${prefix}. ${capitalized}`;
 }
 
+export interface PublishReadinessResult {
+  allowed: boolean;
+  readyCount: number;
+  totalCount: number;
+  reason?: string;
+}
+
+export function canPublishCourse(
+  lessons: Array<{ video_status?: string | null; video_filename?: string | null }>,
+): PublishReadinessResult {
+  const totalCount = lessons.length;
+  if (totalCount === 0) {
+    return {
+      allowed: false,
+      readyCount: 0,
+      totalCount: 0,
+      reason: 'Upload at least 1 MP4/WEBM/MOV video lesson before publishing this course.',
+    };
+  }
+  let readyCount = 0;
+  for (const lesson of lessons) {
+    const hasFilename = Boolean((lesson.video_filename || '').trim());
+    const statusOk = lesson.video_status ? lesson.video_status === 'ready' : true;
+    if (hasFilename && statusOk) {
+      readyCount++;
+    }
+  }
+  if (readyCount < totalCount) {
+    return {
+      allowed: false,
+      readyCount,
+      totalCount,
+      reason: `Cannot publish yet: ${readyCount}/${totalCount} lessons have uploaded MP4/WEBM/MOV video files.`,
+    };
+  }
+  return { allowed: true, readyCount, totalCount };
+}
+
+export function formatWatermarkLabel(email?: string | null, userId?: number | null): string {
+  const cleanEmail = (email || '').trim();
+  const hasValidId = typeof userId === 'number' && Number.isInteger(userId) && userId > 0;
+  if (cleanEmail && hasValidId) {
+    return `${cleanEmail} • ID #${userId}`;
+  }
+  if (cleanEmail) {
+    return cleanEmail;
+  }
+  if (hasValidId) {
+    return `Student ID #${userId}`;
+  }
+  return 'CourseX Protected Stream';
+}
+
+const WATERMARK_POSITIONS = [
+  'top-3 left-3',
+  'top-3 right-3',
+  'bottom-16 right-3',
+  'bottom-16 left-3',
+] as const;
+
+export function getWatermarkPositionClass(stepIndex: number): string {
+  const safeIdx = Math.abs(Math.floor(stepIndex)) % WATERMARK_POSITIONS.length;
+  return WATERMARK_POSITIONS[safeIdx];
+}
+
+export function parseLessonCaptions(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((item) => String(item).trim()).filter(Boolean);
+  }
+  if (typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item).trim()).filter(Boolean);
+      }
+    } catch {
+      // fall back to newline split
+    }
+  }
+  return trimmed
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+export function isValidVideoMagicHeader(headerBytes: Uint8Array, ext: string): boolean {
+  if (!headerBytes || headerBytes.length < 8) return false;
+  const cleanExt = (ext || '').toLowerCase();
+  if (cleanExt === '.webm') {
+    // EBML header: 0x1A 0x45 0xDF 0xA3
+    return (
+      headerBytes[0] === 0x1a &&
+      headerBytes[1] === 0x45 &&
+      headerBytes[2] === 0xdf &&
+      headerBytes[3] === 0xa3
+    );
+  }
+  if (cleanExt === '.mp4' || cleanExt === '.m4v' || cleanExt === '.mov') {
+    // ISO Base Media / QuickTime box signatures at offset 4..7
+    const boxType = String.fromCharCode(
+      headerBytes[4],
+      headerBytes[5],
+      headerBytes[6],
+      headerBytes[7],
+    );
+    return boxType === 'ftyp' || boxType === 'moov' || boxType === 'mdat' || boxType === 'wide';
+  }
+  return false;
+}
+
+export const DEFAULT_VIDEO_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB chunk keeps 206 responses well below Cloud Run 32 MB limit
+
+export type ParsedByteRangeResult =
+  | { kind: 'full' }
+  | { kind: 'partial'; start: number; end: number; chunkSize: number }
+  | { kind: 'invalid' };
+
+export function parseHttpRangeHeader(
+  rangeHeader: string | undefined | null,
+  fileSize: number,
+  maxChunkBytes: number = DEFAULT_VIDEO_CHUNK_BYTES,
+): ParsedByteRangeResult {
+  if (!Number.isFinite(fileSize) || fileSize <= 0) {
+    return { kind: 'invalid' };
+  }
+  const raw = (rangeHeader || '').trim();
+  if (!raw) {
+    return { kind: 'full' };
+  }
+
+  // Suffix byte range: bytes=-<suffixLength>
+  const suffixMatch = /^bytes=-(\d+)$/.exec(raw);
+  if (suffixMatch) {
+    const suffixLength = Number(suffixMatch[1]);
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
+      return { kind: 'invalid' };
+    }
+    const start = Math.max(0, fileSize - suffixLength);
+    const maxEnd = Math.min(fileSize - 1, start + Math.max(1, maxChunkBytes) - 1);
+    return {
+      kind: 'partial',
+      start,
+      end: maxEnd,
+      chunkSize: maxEnd - start + 1,
+    };
+  }
+
+  // Explicit or open-ended range: bytes=<start>- or bytes=<start>-<end>
+  const match = /^bytes=(\d+)-(\d*)$/.exec(raw);
+  if (!match) {
+    return { kind: 'invalid' };
+  }
+  const start = Number(match[1]);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= fileSize) {
+    return { kind: 'invalid' };
+  }
+
+  const hasExplicitEnd = match[2].length > 0;
+  const requestedEnd = hasExplicitEnd ? Number(match[2]) : fileSize - 1;
+  if (!Number.isSafeInteger(requestedEnd) || requestedEnd < start) {
+    return { kind: 'invalid' };
+  }
+
+  const clampedEnd = Math.min(requestedEnd, fileSize - 1);
+  const safeMaxEnd = Math.min(clampedEnd, start + Math.max(1, maxChunkBytes) - 1);
+  return {
+    kind: 'partial',
+    start,
+    end: safeMaxEnd,
+    chunkSize: safeMaxEnd - start + 1,
+  };
+}

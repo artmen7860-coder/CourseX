@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import bcrypt from 'bcryptjs';
 import cookieParser from 'cookie-parser';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
@@ -9,10 +10,14 @@ import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import {
   calculateCourseProgress,
+  canPublishCourse,
   canTransitionPaymentStatus,
   canWatchLesson,
   DEFAULT_COURSE_PRICE_INR,
   FAMX_QR_IMAGE_PATH,
+  isValidVideoMagicHeader,
+  parseHttpRangeHeader,
+  parseLessonCaptions,
   slugifyTitle,
   UPI_ID,
   validateUpiTransactionId,
@@ -20,6 +25,7 @@ import {
 import {
   attachOptionalAuth,
   clearSessionCookie,
+  MEDIA_TOKEN_TTL_SECONDS,
   requireAdmin,
   requireAuth,
   setSessionCookie,
@@ -38,8 +44,28 @@ import {
   THUMBNAILS_DIR,
   VIDEOS_DIR,
 } from './src/server/db.ts';
+import { HINDI_COURSES_SEED } from './src/server/hindiCoursesSeed.ts';
 
 initDatabase();
+
+const SEEDED_HINDI_SLUGS = new Set(HINDI_COURSES_SEED.map((c) => c.slug));
+
+function verifyCoursePublishReadiness(courseId: number) {
+  const lessons = db
+    .prepare('SELECT id, video_filename, video_status FROM lessons WHERE course_id = ?')
+    .all(courseId) as Array<{ id: number; video_filename: string; video_status: string }>;
+
+  const verifiedLessons = lessons.map((l) => {
+    const resolved = l.video_filename ? resolveConfinedPath(VIDEOS_DIR, l.video_filename) : null;
+    const fileExists = Boolean(resolved && fs.existsSync(resolved) && fs.statSync(resolved).size > 0);
+    return {
+      video_filename: fileExists ? l.video_filename : '',
+      video_status: fileExists && l.video_status === 'ready' ? 'ready' : 'pending_upload',
+    };
+  });
+
+  return canPublishCourse(verifiedLessons);
+}
 
 const app = express();
 app.set('trust proxy', 1);
@@ -48,8 +74,70 @@ app.use(cookieParser());
 
 const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
-const VIDEO_MIME_TYPES = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/x-m4v']);
+const VIDEO_MIME_TYPES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/x-m4v',
+  'application/octet-stream',
+  '',
+]);
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v']);
+
+function verifyUploadedVideoSignature(filePath: string, originalFilename: string): boolean {
+  try {
+    const ext = path.extname(originalFilename || '').toLowerCase();
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(16);
+    const bytesRead = fs.readSync(fd, buf, 0, 16, 0);
+    fs.closeSync(fd);
+    if (bytesRead < 8) return false;
+    return isValidVideoMagicHeader(buf.subarray(0, bytesRead), ext);
+  } catch {
+    return false;
+  }
+}
+
+function optimizeMp4ForStreaming(filePath: string, originalFilename: string): void {
+  const ext = path.extname(originalFilename || filePath).toLowerCase();
+  if (ext !== '.mp4' && ext !== '.m4v' && ext !== '.mov') return;
+  const tmpPath = `${filePath}.faststart${ext}`;
+  try {
+    execFileSync(
+      'ffmpeg',
+      ['-y', '-i', filePath, '-c', 'copy', '-movflags', '+faststart', tmpPath],
+      { stdio: 'ignore', timeout: 30_000 },
+    );
+    if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+      fs.renameSync(tmpPath, filePath);
+    }
+  } catch {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+}
+
+function probeVideoDurationSeconds(filePath: string): number | null {
+  try {
+    const out = execFileSync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
+      { encoding: 'utf8', timeout: 10_000 },
+    ).trim();
+    const parsed = Number(out);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.max(1, Math.round(parsed));
+    }
+  } catch {
+    // ignore ffprobe unavailability
+  }
+  return null;
+}
 
 function createStorage(destDir: string, allowedMimes: Set<string>, allowedExts: Set<string>) {
   return multer.diskStorage({
@@ -65,7 +153,8 @@ function createStorage(destDir: string, allowedMimes: Set<string>, allowedExts: 
 function makeFileFilter(allowedMimes: Set<string>, allowedExts: Set<string>, label: string) {
   return (_req: express.Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
-    if (!allowedMimes.has(file.mimetype) || !allowedExts.has(ext)) {
+    const mime = (file.mimetype || '').toLowerCase();
+    if (!allowedExts.has(ext) || !allowedMimes.has(mime)) {
       cb(new Error(`Invalid ${label} file format.`));
       return;
     }
@@ -82,13 +171,13 @@ const uploadScreenshot = multer({
 const uploadThumbnail = multer({
   storage: createStorage(THUMBNAILS_DIR, IMAGE_MIME_TYPES, IMAGE_EXTS),
   fileFilter: makeFileFilter(IMAGE_MIME_TYPES, IMAGE_EXTS, 'thumbnail image (PNG, JPG, WEBP)'),
-  limits: { fileSize: 5 * 1024 * 1024 },
+  limits: { fileSize: 10 * 1024 * 1024 },
 });
 
 const uploadVideo = multer({
   storage: createStorage(VIDEOS_DIR, VIDEO_MIME_TYPES, VIDEO_EXTS),
   fileFilter: makeFileFilter(VIDEO_MIME_TYPES, VIDEO_EXTS, 'video (MP4, WEBM, MOV)'),
-  limits: { fileSize: 250 * 1024 * 1024 },
+  limits: { fileSize: 500 * 1024 * 1024 },
 });
 
 // Serve uploaded public thumbnails with strict confinement
@@ -297,9 +386,10 @@ app.get('/api/courses', attachOptionalAuth, (req: AuthenticatedRequest, res) => 
   const courses = db
     .prepare(
       `SELECT
-        c.id, c.slug, c.title, c.subtitle, c.description, c.category, c.level,
-        c.instructor_name, c.price_inr, c.thumbnail_url, c.is_featured, c.created_at,
+        c.id, c.slug, c.title, c.subtitle, c.description, c.category, c.level, c.language,
+        c.instructor_name, c.price_inr, c.thumbnail_url, c.is_featured, c.is_published, c.created_at,
         COUNT(l.id) AS lesson_count,
+        SUM(CASE WHEN l.video_status = 'ready' AND COALESCE(TRIM(l.video_filename), '') != '' THEN 1 ELSE 0 END) AS ready_lesson_count,
         COALESCE(SUM(l.duration_seconds), 0) AS total_duration_seconds
       FROM courses c
       LEFT JOIN lessons l ON l.course_id = c.id
@@ -322,7 +412,7 @@ app.get('/api/courses', attachOptionalAuth, (req: AuthenticatedRequest, res) => 
       if (featured && Number(c.is_featured) !== 1) return false;
       if (category && category !== 'All' && String(c.category) !== category) return false;
       if (q) {
-        const hay = `${c.title} ${c.subtitle} ${c.category} ${c.instructor_name}`.toLowerCase();
+        const hay = `${c.title} ${c.subtitle} ${c.category} ${c.instructor_name} ${c.language || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -330,19 +420,53 @@ app.get('/api/courses', attachOptionalAuth, (req: AuthenticatedRequest, res) => 
     .map((c) => ({
       ...c,
       is_featured: Number(c.is_featured) === 1,
+      is_published: Number(c.is_published) === 1,
+      ready_lesson_count: Number(c.ready_lesson_count || 0),
       enrolled: req.authUser ? req.authUser.role === 'admin' || enrolledCourseIds.has(Number(c.id)) : false,
     }));
 
   res.json({ courses: filtered });
 });
 
+// Upcoming seeded Hindi curriculum tracks awaiting real MP4 video upload (never leaks private admin Drafts)
+app.get('/api/courses/roadmap', (_req, res) => {
+  const courses = db
+    .prepare(
+      `SELECT
+        c.id, c.slug, c.title, c.subtitle, c.description, c.category, c.level, c.language,
+        c.instructor_name, c.price_inr, c.thumbnail_url, c.is_featured, c.is_published, c.created_at,
+        COUNT(l.id) AS lesson_count,
+        SUM(CASE WHEN l.video_status = 'ready' AND COALESCE(TRIM(l.video_filename), '') != '' THEN 1 ELSE 0 END) AS ready_lesson_count,
+        COALESCE(SUM(l.duration_seconds), 0) AS total_duration_seconds
+      FROM courses c
+      LEFT JOIN lessons l ON l.course_id = c.id
+      WHERE c.is_published = 0
+      GROUP BY c.id
+      ORDER BY c.id ASC`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const upcoming = courses
+    .filter((c) => SEEDED_HINDI_SLUGS.has(String(c.slug)))
+    .map((c) => ({
+      ...c,
+      is_featured: Number(c.is_featured) === 1,
+      is_published: false,
+      coming_soon: true,
+      ready_lesson_count: Number(c.ready_lesson_count || 0),
+      enrolled: false,
+    }));
+
+  res.json({ courses: upcoming });
+});
+
 app.get('/api/courses/:slug', attachOptionalAuth, (req: AuthenticatedRequest, res) => {
   const course = db
     .prepare(
-      `SELECT id, slug, title, subtitle, description, category, level,
+      `SELECT id, slug, title, subtitle, description, category, level, language,
               instructor_name, price_inr, thumbnail_url, is_featured, is_published,
               what_you_learn, created_at
-       FROM courses WHERE slug = ? AND is_published = 1`,
+       FROM courses WHERE slug = ?`,
     )
     .get(req.params.slug) as Record<string, unknown> | undefined;
 
@@ -351,17 +475,24 @@ app.get('/api/courses/:slug', attachOptionalAuth, (req: AuthenticatedRequest, re
     return;
   }
 
-  // Never expose video_filename to public/unauthenticated endpoints
+  const isPublished = Number(course.is_published) === 1;
+  const isSeededUpcoming = !isPublished && SEEDED_HINDI_SLUGS.has(String(course.slug));
+  if (!isPublished && !isSeededUpcoming) {
+    res.status(404).json({ error: 'Course not found.' });
+    return;
+  }
+
+  // Never expose video_filename or internal production scripts to public endpoints
   const lessons = db
     .prepare(
-      `SELECT id, course_id, title, description, sort_order, duration_seconds, is_free_preview
+      `SELECT id, course_id, title, description, sort_order, duration_seconds, video_status, captions_json, thumbnail_url, is_free_preview
        FROM lessons WHERE course_id = ? ORDER BY sort_order ASC, id ASC`,
     )
     .all(Number(course.id)) as Array<Record<string, unknown>>;
 
   let enrolled = false;
   let latestPayment: Record<string, unknown> | null = null;
-  if (req.authUser) {
+  if (req.authUser && isPublished) {
     if (req.authUser.role === 'admin') {
       enrolled = true;
     } else {
@@ -386,18 +517,24 @@ app.get('/api/courses/:slug', attachOptionalAuth, (req: AuthenticatedRequest, re
     parsedLearning = [];
   }
 
+  const readyLessonCount = lessons.filter((l) => l.video_status === 'ready').length;
+
   res.json({
     course: {
       ...course,
       is_featured: Number(course.is_featured) === 1,
+      is_published: isPublished,
+      coming_soon: !isPublished,
+      ready_lesson_count: readyLessonCount,
       what_you_learn: parsedLearning,
       enrolled,
       latest_payment: latestPayment,
     },
-    lessons: lessons.map((l) => ({
+    lessons: lessons.map(({ captions_json, ...l }) => ({
       ...l,
+      captions: parseLessonCaptions(captions_json),
       is_free_preview: Number(l.is_free_preview) === 1,
-      locked: !canWatchLesson(enrolled, Number(l.is_free_preview) === 1, req.authUser?.role),
+      locked: !isPublished || !canWatchLesson(enrolled, Number(l.is_free_preview) === 1, req.authUser?.role),
     })),
   });
 });
@@ -644,7 +781,7 @@ app.get('/api/courses/:slug/player', requireAuth, (req: AuthenticatedRequest, re
 
   const lessons = db
     .prepare(
-      `SELECT id, course_id, title, description, sort_order, duration_seconds, is_free_preview
+      `SELECT id, course_id, title, description, sort_order, duration_seconds, video_status, captions_json, thumbnail_url, is_free_preview
        FROM lessons WHERE course_id = ? ORDER BY sort_order ASC, id ASC`,
     )
     .all(courseId) as Array<Record<string, unknown>>;
@@ -676,12 +813,13 @@ app.get('/api/courses/:slug/player', requireAuth, (req: AuthenticatedRequest, re
   res.json({
     course,
     enrolled,
-    lessons: lessons.map((l) => {
+    lessons: lessons.map(({ captions_json, ...l }) => {
       const lid = Number(l.id);
       const isPreview = Number(l.is_free_preview) === 1;
       const unlocked = canWatchLesson(enrolled, isPreview, user.role);
       return {
         ...l,
+        captions: parseLessonCaptions(captions_json),
         is_free_preview: isPreview,
         locked: !unlocked,
         watched_seconds: progressMap[lid]?.watched_seconds || 0,
@@ -696,8 +834,17 @@ app.get('/api/lessons/:lessonId/playback', requireAuth, (req: AuthenticatedReque
   const user = req.authUser!;
   const lessonId = Number(req.params.lessonId);
   const lesson = db
-    .prepare('SELECT id, course_id, title, is_free_preview FROM lessons WHERE id = ?')
-    .get(lessonId) as { id: number; course_id: number; title: string; is_free_preview: number } | undefined;
+    .prepare('SELECT id, course_id, title, video_filename, video_status, is_free_preview FROM lessons WHERE id = ?')
+    .get(lessonId) as
+    | {
+        id: number;
+        course_id: number;
+        title: string;
+        video_filename: string;
+        video_status: string;
+        is_free_preview: number;
+      }
+    | undefined;
 
   if (!lesson) {
     res.status(404).json({ error: 'Lesson not found.' });
@@ -717,13 +864,53 @@ app.get('/api/lessons/:lessonId/playback', requireAuth, (req: AuthenticatedReque
     return;
   }
 
+  const videoPath = lesson.video_filename ? resolveConfinedPath(VIDEOS_DIR, lesson.video_filename) : null;
+  if (
+    lesson.video_status !== 'ready' ||
+    !videoPath ||
+    !fs.existsSync(videoPath) ||
+    fs.statSync(videoPath).size === 0
+  ) {
+    res.status(404).json({ error: 'Video file has not been uploaded for this lesson yet.' });
+    return;
+  }
+
   const mediaToken = signMediaToken(user.id, lesson.id, lesson.course_id);
+  const expiresAt = new Date(Date.now() + MEDIA_TOKEN_TTL_SECONDS * 1000).toISOString();
   res.json({
     streamUrl: `/api/videos/stream?token=${encodeURIComponent(mediaToken)}`,
+    expiresAt,
+    expiresInSeconds: MEDIA_TOKEN_TTL_SECONDS,
   });
 });
 
+function applyVideoStreamCorsHeaders(req: express.Request, res: express.Response): void {
+  const origin = req.headers.origin;
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+  if (typeof origin === 'string' && typeof host === 'string') {
+    try {
+      if (new URL(origin).host === host) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+      }
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  res.setHeader('Vary', 'Origin, Range');
+}
+
+app.options('/api/videos/stream', (req, res) => {
+  applyVideoStreamCorsHeaders(req, res);
+  res.status(204).end();
+});
+
 app.get('/api/videos/stream', (req, res) => {
+  applyVideoStreamCorsHeaders(req, res);
+
   const token = String(req.query.token || '');
   const payload = verifyMediaToken(token);
   if (!payload) {
@@ -735,9 +922,17 @@ app.get('/api/videos/stream', (req, res) => {
     .prepare('SELECT id, role FROM users WHERE id = ?')
     .get(payload.uid) as { id: number; role: string } | undefined;
   const lesson = db
-    .prepare('SELECT id, course_id, video_filename, is_free_preview FROM lessons WHERE id = ? AND course_id = ?')
+    .prepare(
+      'SELECT id, course_id, video_filename, video_status, is_free_preview FROM lessons WHERE id = ? AND course_id = ?',
+    )
     .get(payload.lid, payload.cid) as
-    | { id: number; course_id: number; video_filename: string; is_free_preview: number }
+    | {
+        id: number;
+        course_id: number;
+        video_filename: string;
+        video_status: string;
+        is_free_preview: number;
+      }
     | undefined;
 
   if (!user || !lesson) {
@@ -753,48 +948,84 @@ app.get('/api/videos/stream', (req, res) => {
     return;
   }
 
-  const videoPath = resolveConfinedPath(VIDEOS_DIR, lesson.video_filename);
-  if (!videoPath || !fs.existsSync(videoPath)) {
+  const videoPath = lesson.video_filename ? resolveConfinedPath(VIDEOS_DIR, lesson.video_filename) : null;
+  if (lesson.video_status !== 'ready' || !videoPath || !fs.existsSync(videoPath)) {
     res.status(404).json({ error: 'Video file missing on server.' });
     return;
   }
 
   const stat = fs.statSync(videoPath);
   const fileSize = stat.size;
+  if (fileSize === 0) {
+    res.status(404).json({ error: 'Video file is empty.' });
+    return;
+  }
   const ext = path.extname(videoPath).toLowerCase();
   const contentType =
-    ext === '.webm' ? 'video/webm' : ext === '.mov' ? 'video/quicktime' : 'video/mp4';
+    ext === '.webm'
+      ? 'video/webm'
+      : ext === '.mov'
+        ? 'video/quicktime'
+        : ext === '.m4v'
+          ? 'video/x-m4v'
+          : 'video/mp4';
 
-  const range = req.headers.range;
-  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Accept-Ranges', 'bytes');
 
-  if (range) {
-    const match = /^bytes=(\d+)-(\d*)$/.exec(range);
-    if (!match) {
-      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-      return;
-    }
-    const start = Number(match[1]);
-    const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
-    if (start >= fileSize || start > end) {
-      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-      return;
-    }
-    const chunkSize = end - start + 1;
+  const parsedRange = parseHttpRangeHeader(req.headers.range, fileSize);
+  if (parsedRange.kind === 'invalid') {
+    res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+    return;
+  }
+
+  if (parsedRange.kind === 'partial') {
+    const { start, end, chunkSize } = parsedRange;
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${fileSize}`,
       'Content-Length': chunkSize,
       'Content-Type': contentType,
     });
-    fs.createReadStream(videoPath, { start, end }).pipe(res);
-  } else {
-    res.writeHead(200, {
-      'Content-Length': fileSize,
-      'Content-Type': contentType,
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const stream = fs.createReadStream(videoPath, { start, end });
+    res.on('close', () => stream.destroy());
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).end();
+      } else {
+        res.end();
+      }
     });
-    fs.createReadStream(videoPath).pipe(res);
+    stream.pipe(res);
+    return;
   }
+
+  res.writeHead(200, {
+    'Content-Length': fileSize,
+    'Content-Type': contentType,
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(videoPath);
+  res.on('close', () => stream.destroy());
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(500).end();
+    } else {
+      res.end();
+    }
+  });
+  stream.pipe(res);
 });
 
 app.post('/api/lessons/:lessonId/progress', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1054,12 +1285,12 @@ app.get('/api/admin/courses', requireAdmin, (_req, res) => {
   const rows = db
     .prepare(
       `SELECT c.*,
-              COUNT(DISTINCT l.id) AS lesson_count,
-              COUNT(DISTINCT e.id) AS student_count
+              (SELECT COUNT(*) FROM lessons l WHERE l.course_id = c.id) AS lesson_count,
+              (SELECT COUNT(*) FROM lessons l WHERE l.course_id = c.id AND l.video_status = 'ready' AND COALESCE(TRIM(l.video_filename), '') != '') AS ready_lesson_count,
+              (SELECT COUNT(*) FROM enrollments e WHERE e.course_id = c.id) AS student_count,
+              (SELECT COUNT(*) FROM payments p WHERE p.course_id = c.id AND p.status = 'approved') AS sales_count,
+              (SELECT COALESCE(SUM(p.amount_inr), 0) FROM payments p WHERE p.course_id = c.id AND p.status = 'approved') AS sales_revenue_inr
        FROM courses c
-       LEFT JOIN lessons l ON l.course_id = c.id
-       LEFT JOIN enrollments e ON e.course_id = c.id
-       GROUP BY c.id
        ORDER BY c.id DESC`,
     )
     .all() as Array<Record<string, unknown>>;
@@ -1076,6 +1307,11 @@ app.get('/api/admin/courses', requireAdmin, (_req, res) => {
         ...r,
         is_featured: Number(r.is_featured) === 1,
         is_published: Number(r.is_published) === 1,
+        lesson_count: Number(r.lesson_count || 0),
+        ready_lesson_count: Number(r.ready_lesson_count || 0),
+        student_count: Number(r.student_count || 0),
+        sales_count: Number(r.sales_count || 0),
+        sales_revenue_inr: Number(r.sales_revenue_inr || 0),
         what_you_learn: whatYouLearn,
       };
     }),
@@ -1100,6 +1336,7 @@ app.post(
     const description = String(req.body?.description || '').trim();
     const category = String(req.body?.category || 'Development').trim();
     const level = String(req.body?.level || 'All Levels').trim();
+    const language = String(req.body?.language || 'Hindi').trim() || 'Hindi';
     const instructorName = String(req.body?.instructorName || '').trim();
     const rawPrice = req.body?.priceInr;
     const settings = getSiteSettings();
@@ -1108,7 +1345,15 @@ app.post(
       rawPrice !== undefined && rawPrice !== '' ? Math.max(1, Math.round(Number(rawPrice))) : defaultPrice;
     const isFeatured = req.body?.isFeatured === 'true' || req.body?.isFeatured === true ? 1 : 0;
     const isPublished =
-      req.body?.isPublished === 'false' || req.body?.isPublished === false ? 0 : 1;
+      req.body?.isPublished === 'true' || req.body?.isPublished === true ? 1 : 0;
+
+    if (isPublished === 1) {
+      if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(400).json({
+        error: 'Upload at least 1 MP4/WEBM/MOV video lesson before publishing this course.',
+      });
+      return;
+    }
 
     let whatYouLearn: string[] = [];
     if (typeof req.body?.whatYouLearn === 'string') {
@@ -1145,9 +1390,9 @@ app.post(
     const info = db
       .prepare(
         `INSERT INTO courses (
-          slug, title, subtitle, description, category, level, instructor_name,
+          slug, title, subtitle, description, category, level, language, instructor_name,
           price_inr, thumbnail_url, is_featured, is_published, what_you_learn
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         slug,
@@ -1156,11 +1401,12 @@ app.post(
         description,
         category,
         level,
+        language,
         instructorName,
         priceInr,
         thumbnailUrl,
         isFeatured,
-        isPublished,
+        0,
         JSON.stringify(whatYouLearn),
       );
 
@@ -1198,6 +1444,7 @@ app.put(
     const description = String(req.body?.description || existing.description).trim();
     const category = String(req.body?.category || existing.category).trim();
     const level = String(req.body?.level || existing.level).trim();
+    const language = String(req.body?.language || existing.language || 'English').trim();
     const instructorName = String(req.body?.instructorName || existing.instructor_name).trim();
     const priceInr =
       req.body?.priceInr !== undefined && req.body?.priceInr !== ''
@@ -1217,6 +1464,15 @@ app.put(
           ? 1
           : 0
         : Number(existing.is_published);
+
+    if (isPublished === 1) {
+      const readiness = verifyCoursePublishReadiness(courseId);
+      if (!readiness.allowed) {
+        if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        res.status(400).json({ error: readiness.reason });
+        return;
+      }
+    }
 
     let thumbnailUrl = String(req.body?.thumbnailUrl || existing.thumbnail_url).trim();
     if (req.file) {
@@ -1252,7 +1508,7 @@ app.put(
 
     db.prepare(
       `UPDATE courses SET
-        title = ?, subtitle = ?, description = ?, category = ?, level = ?,
+        title = ?, subtitle = ?, description = ?, category = ?, level = ?, language = ?,
         instructor_name = ?, price_inr = ?, thumbnail_url = ?, is_featured = ?,
         is_published = ?, what_you_learn = ?, updated_at = datetime('now')
        WHERE id = ?`,
@@ -1262,6 +1518,7 @@ app.put(
       description,
       category,
       level,
+      language,
       instructorName,
       priceInr,
       thumbnailUrl,
@@ -1284,6 +1541,13 @@ app.patch('/api/admin/courses/:id/status', requireAdmin, (req, res) => {
     return;
   }
   const isPublished = Boolean(req.body?.isPublished) ? 1 : 0;
+  if (isPublished === 1) {
+    const readiness = verifyCoursePublishReadiness(courseId);
+    if (!readiness.allowed) {
+      res.status(400).json({ error: readiness.reason });
+      return;
+    }
+  }
   db.prepare(`UPDATE courses SET is_published = ?, updated_at = datetime('now') WHERE id = ?`).run(
     isPublished,
     courseId,
@@ -1330,11 +1594,16 @@ app.get('/api/admin/courses/:id/lessons', requireAdmin, (req, res) => {
   const lessons = db
     .prepare(
       `SELECT id, course_id, title, description, sort_order, duration_seconds,
-              video_filename, is_free_preview, created_at
+              video_filename, video_status, script_text, production_plan, captions_json, thumbnail_url, is_free_preview, created_at
        FROM lessons WHERE course_id = ? ORDER BY sort_order ASC, id ASC`,
     )
-    .all(courseId);
-  res.json({ lessons });
+    .all(courseId) as Array<Record<string, unknown>>;
+  res.json({
+    lessons: lessons.map(({ captions_json, ...l }) => ({
+      ...l,
+      captions: parseLessonCaptions(captions_json),
+    })),
+  });
 });
 
 app.post(
@@ -1360,6 +1629,9 @@ app.post(
 
     const title = String(req.body?.title || '').trim();
     const description = String(req.body?.description || '').trim();
+    const scriptText = String(req.body?.scriptText || '').trim();
+    const productionPlan = String(req.body?.productionPlan || '').trim();
+    const captions = parseLessonCaptions(req.body?.captions ?? req.body?.captionsJson ?? '');
     const durationSeconds = Math.max(10, Math.round(Number(req.body?.durationSeconds || 180)));
     const isFreePreview =
       req.body?.isFreePreview === 'true' || req.body?.isFreePreview === true ? 1 : 0;
@@ -1373,6 +1645,16 @@ app.post(
       res.status(400).json({ error: 'Please upload a video file (MP4, WEBM, or MOV).' });
       return;
     }
+    if (!verifyUploadedVideoSignature(req.file.path, req.file.originalname)) {
+      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(400).json({ error: 'Invalid or corrupted video file. Please upload a real MP4, MOV, or WEBM file.' });
+      return;
+    }
+    optimizeMp4ForStreaming(req.file.path, req.file.originalname);
+    const probedDuration = probeVideoDurationSeconds(req.file.path);
+    const finalDurationSeconds = req.body?.durationSeconds
+      ? durationSeconds
+      : probedDuration || durationSeconds;
 
     const maxOrder = db
       .prepare('SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM lessons WHERE course_id = ?')
@@ -1382,21 +1664,31 @@ app.post(
     const info = db
       .prepare(
         `INSERT INTO lessons (
-          course_id, title, description, sort_order, duration_seconds, video_filename, is_free_preview
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          course_id, title, description, sort_order, duration_seconds,
+          video_filename, video_status, script_text, production_plan, captions_json, is_free_preview
+        ) VALUES (?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?)`,
       )
       .run(
         courseId,
         title,
         description,
         sortOrder,
-        durationSeconds,
+        finalDurationSeconds,
         req.file.filename,
+        scriptText,
+        productionPlan,
+        JSON.stringify(captions),
         isFreePreview,
       );
 
-    const created = db.prepare('SELECT * FROM lessons WHERE id = ?').get(Number(info.lastInsertRowid));
-    res.status(201).json({ lesson: created });
+    db.prepare(`UPDATE courses SET updated_at = datetime('now') WHERE id = ?`).run(courseId);
+    const created = db.prepare('SELECT * FROM lessons WHERE id = ?').get(Number(info.lastInsertRowid)) as Record<string, unknown>;
+    res.status(201).json({
+      lesson: {
+        ...created,
+        captions,
+      },
+    });
   },
 );
 
@@ -1433,11 +1725,16 @@ app.put('/api/admin/courses/:id/lessons/reorder', requireAdmin, (req, res) => {
   const updatedLessons = db
     .prepare(
       `SELECT id, course_id, title, description, sort_order, duration_seconds,
-              video_filename, is_free_preview, created_at
+              video_filename, video_status, script_text, production_plan, captions_json, thumbnail_url, is_free_preview, created_at
        FROM lessons WHERE course_id = ? ORDER BY sort_order ASC, id ASC`,
     )
-    .all(courseId);
-  res.json({ lessons: updatedLessons });
+    .all(courseId) as Array<Record<string, unknown>>;
+  res.json({
+    lessons: updatedLessons.map(({ captions_json, ...l }) => ({
+      ...l,
+      captions: parseLessonCaptions(captions_json),
+    })),
+  });
 });
 
 app.put(
@@ -1465,6 +1762,10 @@ app.put(
           sort_order: number;
           duration_seconds: number;
           video_filename: string;
+          video_status: string;
+          script_text: string;
+          production_plan: string;
+          captions_json: string;
           is_free_preview: number;
         }
       | undefined;
@@ -1475,8 +1776,23 @@ app.put(
       return;
     }
 
+    if (req.file && !verifyUploadedVideoSignature(req.file.path, req.file.originalname)) {
+      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(400).json({ error: 'Invalid or corrupted video file. Please upload a real MP4, MOV, or WEBM file.' });
+      return;
+    }
+    if (req.file) {
+      optimizeMp4ForStreaming(req.file.path, req.file.originalname);
+    }
+
     const title = String(req.body?.title || existing.title).trim();
     const description = String(req.body?.description ?? existing.description).trim();
+    const scriptText = String(req.body?.scriptText ?? existing.script_text ?? '').trim();
+    const productionPlan = String(req.body?.productionPlan ?? existing.production_plan ?? '').trim();
+    const captions =
+      req.body?.captions !== undefined || req.body?.captionsJson !== undefined
+        ? parseLessonCaptions(req.body?.captions ?? req.body?.captionsJson ?? '')
+        : parseLessonCaptions(existing.captions_json);
     const durationSeconds =
       req.body?.durationSeconds !== undefined && req.body?.durationSeconds !== ''
         ? Math.max(10, Math.round(Number(req.body.durationSeconds)))
@@ -1493,8 +1809,10 @@ app.put(
         : existing.is_free_preview;
 
     let videoFilename = existing.video_filename;
+    let videoStatus = existing.video_status || (videoFilename ? 'ready' : 'pending_upload');
     if (req.file) {
       videoFilename = req.file.filename;
+      videoStatus = 'ready';
       if (existing.video_filename && !existing.video_filename.startsWith('seed-')) {
         const oldPath = resolveConfinedPath(VIDEOS_DIR, existing.video_filename);
         if (oldPath && fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
@@ -1504,12 +1822,112 @@ app.put(
     db.prepare(
       `UPDATE lessons
        SET title = ?, description = ?, sort_order = ?, duration_seconds = ?,
-           video_filename = ?, is_free_preview = ?
+           video_filename = ?, video_status = ?, script_text = ?, production_plan = ?, captions_json = ?, is_free_preview = ?
        WHERE id = ?`,
-    ).run(title, description, sortOrder, durationSeconds, videoFilename, isFreePreview, lessonId);
+    ).run(
+      title,
+      description,
+      sortOrder,
+      durationSeconds,
+      videoFilename,
+      videoStatus,
+      scriptText,
+      productionPlan,
+      JSON.stringify(captions),
+      isFreePreview,
+      lessonId,
+    );
 
-    const updated = db.prepare('SELECT * FROM lessons WHERE id = ?').get(lessonId);
-    res.json({ lesson: updated });
+    db.prepare(`UPDATE courses SET updated_at = datetime('now') WHERE id = ?`).run(existing.course_id);
+    const updated = db.prepare('SELECT * FROM lessons WHERE id = ?').get(lessonId) as Record<string, unknown>;
+    res.json({
+      lesson: {
+        ...updated,
+        captions,
+      },
+    });
+  },
+);
+
+app.post(
+  '/api/admin/lessons/:lessonId/thumbnail',
+  requireAdmin,
+  (req, res, next) => {
+    uploadThumbnail.single('thumbnail')(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err.message || 'Thumbnail upload failed.' });
+        return;
+      }
+      next();
+    });
+  },
+  (req, res) => {
+    const lessonId = Number(req.params.lessonId);
+    const existing = db
+      .prepare('SELECT id, course_id, thumbnail_url FROM lessons WHERE id = ?')
+      .get(lessonId) as { id: number; course_id: number; thumbnail_url: string } | undefined;
+
+    if (!existing) {
+      if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(404).json({ error: 'Lesson not found.' });
+      return;
+    }
+
+    if (!req.file) {
+      res.status(400).json({ error: 'Please select a thumbnail image (PNG, JPG, or WEBP).' });
+      return;
+    }
+
+    const newThumbnailUrl = `/api/thumbnails/${req.file.filename}`;
+    const applyToCourse =
+      req.body?.applyToCourse === 'true' ||
+      req.body?.applyToCourse === true ||
+      req.body?.applyToCourse === '1';
+
+    const courseRow = db
+      .prepare('SELECT id, thumbnail_url FROM courses WHERE id = ?')
+      .get(existing.course_id) as { id: number; thumbnail_url: string } | undefined;
+
+    db.prepare('UPDATE lessons SET thumbnail_url = ? WHERE id = ?').run(newThumbnailUrl, lessonId);
+    if (applyToCourse && courseRow) {
+      db.prepare(`UPDATE courses SET thumbnail_url = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        newThumbnailUrl,
+        courseRow.id,
+      );
+    } else {
+      db.prepare(`UPDATE courses SET updated_at = datetime('now') WHERE id = ?`).run(existing.course_id);
+    }
+
+    // Safely remove obsolete custom uploaded thumbnail files no longer referenced
+    const maybeCleanupThumb = (oldUrl: string) => {
+      if (!oldUrl || !oldUrl.startsWith('/api/thumbnails/')) return;
+      const usedByCourse = db
+        .prepare('SELECT 1 FROM courses WHERE thumbnail_url = ? LIMIT 1')
+        .get(oldUrl);
+      const usedByLesson = db
+        .prepare('SELECT 1 FROM lessons WHERE thumbnail_url = ? LIMIT 1')
+        .get(oldUrl);
+      if (!usedByCourse && !usedByLesson) {
+        const oldPath = resolveConfinedPath(
+          THUMBNAILS_DIR,
+          oldUrl.slice('/api/thumbnails/'.length),
+        );
+        if (oldPath && fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      }
+    };
+    maybeCleanupThumb(existing.thumbnail_url);
+    if (applyToCourse && courseRow) {
+      maybeCleanupThumb(courseRow.thumbnail_url);
+    }
+
+    const updated = db.prepare('SELECT * FROM lessons WHERE id = ?').get(lessonId) as Record<string, unknown>;
+    res.json({
+      lesson: {
+        ...updated,
+        captions: parseLessonCaptions(updated.captions_json),
+      },
+      courseThumbnailUrl: applyToCourse ? newThumbnailUrl : courseRow?.thumbnail_url || '',
+    });
   },
 );
 

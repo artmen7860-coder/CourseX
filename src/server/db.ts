@@ -8,6 +8,7 @@ import {
   FAMX_QR_IMAGE_PATH,
   UPI_ID,
 } from '../lib/courseRules.ts';
+import { HINDI_COURSES_SEED } from './hindiCoursesSeed.ts';
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const STORAGE_DIR = path.resolve(process.cwd(), 'storage');
@@ -36,6 +37,38 @@ export const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
+function runNonDestructiveMigrations(): void {
+  const courseCols = db.prepare('PRAGMA table_info(courses)').all() as Array<{ name: string }>;
+  const courseColNames = new Set(courseCols.map((c) => c.name));
+  if (!courseColNames.has('language')) {
+    db.exec(`ALTER TABLE courses ADD COLUMN language TEXT NOT NULL DEFAULT 'English'`);
+  }
+
+  const lessonCols = db.prepare('PRAGMA table_info(lessons)').all() as Array<{ name: string }>;
+  const lessonColNames = new Set(lessonCols.map((c) => c.name));
+  if (!lessonColNames.has('video_status')) {
+    db.exec(`ALTER TABLE lessons ADD COLUMN video_status TEXT NOT NULL DEFAULT 'ready'`);
+  }
+  if (!lessonColNames.has('script_text')) {
+    db.exec(`ALTER TABLE lessons ADD COLUMN script_text TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!lessonColNames.has('production_plan')) {
+    db.exec(`ALTER TABLE lessons ADD COLUMN production_plan TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!lessonColNames.has('captions_json')) {
+    db.exec(`ALTER TABLE lessons ADD COLUMN captions_json TEXT NOT NULL DEFAULT '[]'`);
+  }
+  if (!lessonColNames.has('thumbnail_url')) {
+    db.exec(`ALTER TABLE lessons ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''`);
+  }
+
+  // Ensure video_status accurately reflects whether a lesson has a video filename
+  db.exec(`
+    UPDATE lessons SET video_status = 'pending_upload' WHERE COALESCE(TRIM(video_filename), '') = '';
+    UPDATE lessons SET video_status = 'ready' WHERE COALESCE(TRIM(video_filename), '') != '';
+  `);
+}
+
 export function initDatabase(): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -57,6 +90,7 @@ export function initDatabase(): void {
       description TEXT NOT NULL,
       category TEXT NOT NULL DEFAULT 'Development',
       level TEXT NOT NULL DEFAULT 'All Levels',
+      language TEXT NOT NULL DEFAULT 'English',
       instructor_name TEXT NOT NULL,
       price_inr INTEGER NOT NULL DEFAULT 50,
       thumbnail_url TEXT NOT NULL,
@@ -74,7 +108,11 @@ export function initDatabase(): void {
       description TEXT NOT NULL DEFAULT '',
       sort_order INTEGER NOT NULL DEFAULT 1,
       duration_seconds INTEGER NOT NULL DEFAULT 120,
-      video_filename TEXT NOT NULL,
+      video_filename TEXT NOT NULL DEFAULT '',
+      video_status TEXT NOT NULL DEFAULT 'ready',
+      script_text TEXT NOT NULL DEFAULT '',
+      production_plan TEXT NOT NULL DEFAULT '',
+      thumbnail_url TEXT NOT NULL DEFAULT '',
       is_free_preview INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -130,9 +168,12 @@ export function initDatabase(): void {
     );
   `);
 
+  runNonDestructiveMigrations();
   ensureSeedSettings();
   ensureSeedVideos();
   ensureSeedCourses();
+  ensureHindiCoursesSeed();
+  ensureAiAnimationCourseSeed();
 }
 
 function ensureSeedSettings(): void {
@@ -491,6 +532,152 @@ function ensureSeedCourses(): void {
   tx();
 }
 
+function ensureHindiCoursesSeed(): void {
+  const findBySlug = db.prepare('SELECT id FROM courses WHERE slug = ?');
+  const insertCourse = db.prepare(`
+    INSERT INTO courses (
+      slug, title, subtitle, description, category, level, language, instructor_name,
+      price_inr, thumbnail_url, is_featured, is_published, what_you_learn
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `);
+  const insertLesson = db.prepare(`
+    INSERT INTO lessons (
+      course_id, title, description, sort_order, duration_seconds,
+      video_filename, video_status, script_text, production_plan, is_free_preview
+    ) VALUES (?, ?, ?, ?, ?, '', 'pending_upload', ?, ?, 0)
+  `);
+
+  const tx = db.transaction(() => {
+    for (const c of HINDI_COURSES_SEED) {
+      const existing = findBySlug.get(c.slug) as { id: number } | undefined;
+      if (existing) {
+        continue;
+      }
+      const info = insertCourse.run(
+        c.slug,
+        c.title,
+        c.subtitle,
+        c.description,
+        c.category,
+        c.level,
+        c.language || 'Hindi',
+        c.instructor_name,
+        c.price_inr,
+        c.thumbnail_url,
+        c.is_featured,
+        JSON.stringify(c.what_you_learn),
+      );
+      const courseId = Number(info.lastInsertRowid);
+      c.lessons.forEach((l, idx) => {
+        insertLesson.run(
+          courseId,
+          l.title,
+          l.description,
+          idx + 1,
+          l.duration_seconds,
+          l.script_text,
+          l.production_plan,
+        );
+      });
+    }
+  });
+  tx();
+}
+
+function ensureAiAnimationCourseSeed(): void {
+  const targetSlug = 'ai-animation-video-kaise-banaye-bilkul-free';
+  const vaultFilename = 'ai-animation-free-hindi.mp4';
+  const uploadedThumbnailUrl = '/assets/aistudio/1796302803232_6ab2ba73.png';
+  const legacySvgThumbnail = '/assets/thumbnails/course-ai-animation-free.svg';
+  const legacyPublicPath = path.resolve(
+    process.cwd(),
+    'public',
+    'assets',
+    'aistudio',
+    'VID_20261202_225011_815_bsl_4270c265.mp4',
+  );
+  const privatePath = resolveConfinedPath(VIDEOS_DIR, vaultFilename);
+
+  if (privatePath && !fs.existsSync(privatePath) && fs.existsSync(legacyPublicPath)) {
+    fs.copyFileSync(legacyPublicPath, privatePath);
+    fs.unlinkSync(legacyPublicPath);
+  }
+
+  const videoReady = Boolean(privatePath && fs.existsSync(privatePath) && fs.statSync(privatePath).size > 0);
+  const existing = db.prepare('SELECT id, thumbnail_url FROM courses WHERE slug = ?').get(targetSlug) as
+    | { id: number; thumbnail_url: string }
+    | undefined;
+  if (existing) {
+    if (!existing.thumbnail_url || existing.thumbnail_url === legacySvgThumbnail) {
+      db.prepare(`UPDATE courses SET thumbnail_url = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        uploadedThumbnailUrl,
+        existing.id,
+      );
+    }
+    db.prepare(
+      `UPDATE lessons
+       SET thumbnail_url = ?
+       WHERE course_id = ? AND (COALESCE(TRIM(thumbnail_url), '') = '' OR thumbnail_url = ?)`,
+    ).run(uploadedThumbnailUrl, existing.id, legacySvgThumbnail);
+    return;
+  }
+
+  const captions = [
+    'बिना पैसे खर्च किए AI Animation वीडियो बनाना सीखें!',
+    'सिर्फ मोबाइल से बनाएं शानदार AI Animation वीडियो।',
+    'AI Animation की पूरी जानकारी, बिल्कुल आसान हिंदी में!',
+  ];
+
+  const whatYouLearn = [
+    ...captions,
+    'ChatGPT Master Prompt, Cartesia Free Hindi Voiceover aur Claude AI 3D Animation MP4 workflow',
+  ];
+
+  const tx = db.transaction(() => {
+    const info = db
+      .prepare(
+        `INSERT INTO courses (
+          slug, title, subtitle, description, category, level, language, instructor_name,
+          price_inr, thumbnail_url, is_featured, is_published, what_you_learn
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        targetSlug,
+        'AI Animation Video Kaise Banaye Bilkul Free',
+        'सिर्फ मोबाइल से बनाएं शानदार 3D AI Animation वीडियो — बिल्कुल आसान हिंदी में!',
+        'बिना पैसे खर्च किए AI Animation वीडियो बनाना सीखें! इस प्रैक्टिकल हिंदी वीडियो लेसन में आप सीधे मोबाइल से ChatGPT Master Prompt, Cartesia.ai से फ्री हिंदी वॉइसओवर और Claude AI से 3D सीन-बाय-सीन Animation MP4 वीडियो बनाना सीखेंगे।',
+        'AI Content Creation',
+        'Beginner to Pro',
+        'Hindi',
+        'CourseX AI Studio',
+        DEFAULT_COURSE_PRICE_INR,
+        uploadedThumbnailUrl,
+        1,
+        videoReady ? 1 : 0,
+        JSON.stringify(whatYouLearn),
+      );
+
+    const courseId = Number(info.lastInsertRowid);
+    db.prepare(
+      `INSERT INTO lessons (
+        course_id, title, description, sort_order, duration_seconds,
+        video_filename, video_status, script_text, production_plan, captions_json, thumbnail_url, is_free_preview
+      ) VALUES (?, ?, ?, 1, 186, ?, ?, ?, ?, ?, ?, 0)`,
+    ).run(
+      courseId,
+      '01. AI Animation Video Kaise Banaye Bilkul Free (Mobile Tutorial)',
+      'बिना पैसे खर्च किए सिर्फ मोबाइल से ChatGPT, Cartesia AI और Claude AI की मदद से 3D AI Animation वीडियो बनाना सीखें।',
+      videoReady ? vaultFilename : '',
+      videoReady ? 'ready' : 'pending_upload',
+      'Step 1: ChatGPT mein Story & Scene-by-Scene Master Prompt generate karein.\nStep 2: Cartesia.ai par Hindi narrator voice choose karke free WAV voiceover download karein.\nStep 3: Claude AI mein voiceover file aur Master Prompt paste karke 3D animated MP4 export karein.',
+      'Actual Android phone screen recording tutorial demonstrating ChatGPT, Cartesia Text-to-Speech, and Claude AI MP4 animation workflow.',
+      JSON.stringify(captions),
+      uploadedThumbnailUrl,
+    );
+  });
+  tx();
+}
+
 export function getSiteSettings(): Record<string, string> {
   const rows = db.prepare('SELECT key, value FROM site_settings').all() as Array<{
     key: string;
@@ -504,3 +691,4 @@ export function getSiteSettings(): Record<string, string> {
   out.qr_image_url = FAMX_QR_IMAGE_PATH;
   return out;
 }
+

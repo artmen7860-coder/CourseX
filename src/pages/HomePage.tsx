@@ -1,13 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ChevronDown,
+  Clapperboard,
+  Cpu,
+  Instagram,
+  Layers,
   Mail,
   MapPin,
   Phone,
   Play,
+  Search,
   ShieldCheck,
+  Sparkles,
   Video,
+  Youtube,
 } from 'lucide-react';
 import { CourseCard } from '../components/CourseCard';
 import { useAuth } from '../context/AuthContext';
@@ -18,7 +25,11 @@ import type { CourseSummary } from '../types/coursex';
 const FAQ_ITEMS = [
   {
     q: 'How do I unlock a course on CourseX?',
-    a: 'Select any course, proceed to Checkout, and pay ₹50 via the official famX QR code or UPI ID (8930773885@fam). Upload your payment screenshot along with your UPI Transaction ID. Once verified by our admin team, your course unlocks automatically in My Courses.',
+    a: 'Select any live course, proceed to Checkout, and pay ₹50 via the official famX QR code or UPI ID (8930773885@fam). Upload your payment screenshot along with your UPI Transaction ID. Once verified by our admin team, your course unlocks automatically in My Courses.',
+  },
+  {
+    q: 'Are the creator & AI courses available in simple Hindi?',
+    a: 'Yes. All 8 new creator and AI courses cover YouTube Shorts, Long-Form YouTube, Instagram Reels, Mobile Video Editing, Thumbnail Design, Channel SEO, and AI Content Creation in clear, step-by-step Hindi.',
   },
   {
     q: 'Why does payment status show Pending after uploading my screenshot?',
@@ -34,10 +45,53 @@ const FAQ_ITEMS = [
   },
 ];
 
+const TRACK_SECTIONS = [
+  {
+    id: 'youtube-growth',
+    category: 'YouTube Growth',
+    eyebrow: 'Track 01 · YouTube Creator Skills',
+    title: 'YouTube Growth Courses',
+    subtitle: 'Shorts hooks, long-form audience retention, channel setup, and search-friendly SEO in Hindi.',
+    icon: Youtube,
+    accent: 'text-[#38BDF8]',
+  },
+  {
+    id: 'instagram-growth',
+    category: 'Instagram Growth',
+    eyebrow: 'Track 02 · Short-Form & Profile Growth',
+    title: 'Instagram Growth Courses',
+    subtitle: 'Reels scripting, crisp mobile pacing, profile optimization, and consistent organic growth in Hindi.',
+    icon: Instagram,
+    accent: 'text-[#A855F7]',
+  },
+  {
+    id: 'video-editing',
+    category: 'Video Editing',
+    eyebrow: 'Track 03 · Editing & Thumbnail Craft',
+    title: 'Video Editing Courses',
+    subtitle: 'Mobile timeline editing, captions, sound cleanup, and click-worthy thumbnail composition in Hindi.',
+    icon: Clapperboard,
+    accent: 'text-[#38BDF8]',
+  },
+  {
+    id: 'ai-learning',
+    category: 'AI Learning',
+    eyebrow: 'Track 04 · AI Creator Workflows',
+    title: 'AI Learning Courses',
+    subtitle: 'Practical AI tools for topic brainstorming, Hindi script drafting, voice workflow, and thumbnails.',
+    icon: Cpu,
+    accent: 'text-[#A855F7]',
+  },
+] as const;
+
 export function HomePage() {
   const { settings, navigate } = useAuth();
-  const [courses, setCourses] = useState<CourseSummary[]>([]);
+  const [publishedCourses, setPublishedCourses] = useState<CourseSummary[]>([]);
+  const [roadmapCourses, setRoadmapCourses] = useState<CourseSummary[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const [exploreQuery, setExploreQuery] = useState('');
+  const [exploreCategory, setExploreCategory] = useState('All');
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
   const [contactForm, setContactForm] = useState({
@@ -53,12 +107,19 @@ export function HomePage() {
 
   useEffect(() => {
     let active = true;
-    apiRequest<{ courses: CourseSummary[] }>('/api/courses')
-      .then((res) => {
-        if (active) setCourses(res.courses || []);
+    Promise.all([
+      apiRequest<{ courses: CourseSummary[] }>('/api/courses'),
+      apiRequest<{ courses: CourseSummary[] }>('/api/courses/roadmap').catch(() => ({ courses: [] })),
+    ])
+      .then(([pubRes, roadRes]) => {
+        if (!active) return;
+        setPublishedCourses(pubRes.courses || []);
+        setRoadmapCourses(roadRes.courses || []);
       })
       .catch(() => {
-        if (active) setCourses([]);
+        if (!active) return;
+        setPublishedCourses([]);
+        setRoadmapCourses([]);
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -68,10 +129,49 @@ export function HomePage() {
     };
   }, []);
 
-  const featuredCourses = courses.filter((c) => c.is_featured).slice(0, 3);
-  const recentCourses = [...courses]
-    .sort((a, b) => b.id - a.id)
-    .slice(0, 3);
+  const allCatalogCourses = useMemo(
+    () => [...publishedCourses, ...roadmapCourses],
+    [publishedCourses, roadmapCourses],
+  );
+
+  const exploreCategories = useMemo(() => {
+    const ordered = [
+      'All',
+      'AI Content Creation',
+      'YouTube Growth',
+      'Instagram Growth',
+      'Video Editing',
+      'AI Learning',
+    ];
+    const extras = new Set<string>();
+    allCatalogCourses.forEach((c) => {
+      if (c.category && !ordered.includes(c.category)) extras.add(c.category);
+    });
+    return [...ordered, ...Array.from(extras)];
+  }, [allCatalogCourses]);
+
+  const exploreFiltered = useMemo(() => {
+    const q = exploreQuery.trim().toLowerCase();
+    return allCatalogCourses.filter((c) => {
+      if (exploreCategory !== 'All' && c.category !== exploreCategory) return false;
+      if (q) {
+        const hay = `${c.title} ${c.subtitle} ${c.category} ${c.instructor_name} ${c.language || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [allCatalogCourses, exploreCategory, exploreQuery]);
+
+  const popularCourses = useMemo(() => {
+    const featured = publishedCourses.filter((c) => c.is_featured);
+    const list = featured.length > 0 ? featured : publishedCourses;
+    return list.slice(0, 3);
+  }, [publishedCourses]);
+
+  const newlyAddedCourses = useMemo(() => {
+    const sorted = [...allCatalogCourses].sort((a, b) => b.id - a.id);
+    return sorted.slice(0, 3);
+  }, [allCatalogCourses]);
 
   const handleContactSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,8 +192,8 @@ export function HomePage() {
   };
 
   return (
-    <div className="bg-[#060913]">
-      {/* Hero Section */}
+    <div className="bg-[#060913] animate-page-enter">
+      {/* 1. Hero Section */}
       <section className="relative border-b border-white/10 bg-gradient-to-b from-[#0B1226] via-[#070B18] to-[#060913]">
         <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8 lg:py-20">
           <div className="grid grid-cols-1 items-stretch gap-10 lg:grid-cols-12">
@@ -101,7 +201,7 @@ export function HomePage() {
               <p className="text-sm font-semibold tracking-wide text-[#38BDF8]">
                 {settings.tagline}
               </p>
-              <h1 className="mt-3 font-display text-4xl font-extrabold leading-[1.1] tracking-tight text-white sm:text-5xl">
+              <h1 className="mt-3 font-display text-4xl font-extrabold leading-[1.08] tracking-tight text-white sm:text-5xl">
                 {settings.hero_heading}
               </h1>
               <p className="mt-5 max-w-xl text-base leading-relaxed text-slate-300 sm:text-lg">
@@ -111,8 +211,12 @@ export function HomePage() {
               <div className="mt-8 flex flex-wrap items-center gap-4">
                 <button
                   type="button"
-                  onClick={() => navigate('/courses')}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-[#7C3AED] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#6D28D9]"
+                  onClick={() => {
+                    const el = document.getElementById('explore-courses');
+                    if (el) el.scrollIntoView({ behavior: 'smooth' });
+                    else navigate('/courses');
+                  }}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-6 py-3 text-sm font-semibold text-white transition-opacity hover:opacity-90"
                 >
                   Explore Courses
                   <ArrowRight className="h-4 w-4" />
@@ -141,7 +245,7 @@ export function HomePage() {
                   <div>
                     <p className="text-xs text-slate-400">Standard Course Access</p>
                     <p className="font-display text-sm font-semibold text-white">
-                      Full Video Syllabus & Progress Tracking
+                      Full Video Syllabus &amp; Progress Tracking
                     </p>
                   </div>
                   <span className="font-mono text-lg font-bold text-[#A855F7] tabular-nums">
@@ -152,7 +256,6 @@ export function HomePage() {
             </div>
           </div>
 
-          {/* 4-column value strip below hero split */}
           <div className="mt-12 grid grid-cols-1 gap-4 border-t border-white/10 pt-8 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4">
               <p className="font-mono text-xl font-bold text-white tabular-nums">
@@ -161,12 +264,12 @@ export function HomePage() {
               <p className="mt-1 text-sm text-slate-300">Single affordable fee per course</p>
             </div>
             <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4">
-              <p className="font-display text-xl font-bold text-white">HD Video Lessons</p>
-              <p className="mt-1 text-sm text-slate-300">Structured playlists with resume support</p>
+              <p className="font-display text-xl font-bold text-white">Hindi &amp; English</p>
+              <p className="mt-1 text-sm text-slate-300">Practical step-by-step video lessons</p>
             </div>
             <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4">
               <p className="font-display text-xl font-bold text-white">Verified UPI Access</p>
-              <p className="mt-1 text-sm text-slate-300">Direct famX QR payment & review</p>
+              <p className="mt-1 text-sm text-slate-300">Direct famX QR payment &amp; review</p>
             </div>
             <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4">
               <p className="font-display text-xl font-bold text-white">Permanent Library</p>
@@ -176,25 +279,63 @@ export function HomePage() {
         </div>
       </section>
 
-      {/* Featured Courses */}
-      <section className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+      {/* 2. Explore All Courses */}
+      <section id="explore-courses" className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
+        <div className="flex flex-col gap-5 border-b border-white/10 pb-6 md:flex-row md:items-end md:justify-between">
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-[#38BDF8]">
-              Curated Curriculum
+              Interactive Catalog
             </p>
             <h2 className="mt-1 font-display text-2xl font-bold text-white sm:text-3xl">
-              Featured Courses
+              Explore All Courses
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={() => navigate('/courses')}
-            className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#A855F7] hover:text-white transition-colors self-start sm:self-auto"
-          >
-            Explore All Courses
-            <ArrowRight className="h-4 w-4" />
-          </button>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <div className="relative w-full sm:w-72">
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="search"
+                value={exploreQuery}
+                onChange={(e) => setExploreQuery(e.target.value)}
+                aria-label="Search CourseX catalog"
+                placeholder="Search YouTube, Reels, AI..."
+                className="w-full rounded-lg border border-white/15 bg-[#0B1120] py-2.5 pl-10 pr-4 text-sm text-white placeholder:text-slate-500 focus:border-[#7C3AED] focus:outline-none"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/courses')}
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-white/15 bg-[#0B1120] px-4 py-2 text-xs font-semibold text-slate-200 hover:border-[#7C3AED] hover:text-white"
+            >
+              Full Catalog
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div
+          className="mt-5 flex flex-wrap items-center gap-2"
+          role="group"
+          aria-label="Filter homepage courses by category"
+        >
+          {exploreCategories.map((cat) => {
+            const active = exploreCategory === cat;
+            return (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setExploreCategory(cat)}
+                className={`whitespace-nowrap shrink-0 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+                  active
+                    ? 'bg-gradient-to-r from-[#2563EB] to-[#7C3AED] text-white'
+                    : 'border border-white/10 bg-[#0B1120] text-slate-300 hover:border-white/25 hover:text-white'
+                }`}
+              >
+                {cat}
+              </button>
+            );
+          })}
         </div>
 
         {loading ? (
@@ -202,29 +343,73 @@ export function HomePage() {
             {[1, 2, 3].map((i) => (
               <div
                 key={i}
-                className="h-[380px] animate-pulse rounded-xl border border-white/10 bg-[#0B1120]"
+                className="h-[360px] animate-pulse rounded-xl border border-white/10 bg-[#0B1120]"
               />
             ))}
           </div>
+        ) : exploreFiltered.length === 0 ? (
+          <div className="mt-8 rounded-xl border border-white/10 bg-[#0B1120] p-10 text-center">
+            <p className="text-sm font-semibold text-white">No courses matched your current filter.</p>
+            <button
+              type="button"
+              onClick={() => {
+                setExploreQuery('');
+                setExploreCategory('All');
+              }}
+              className="mt-3 rounded-lg bg-[#7C3AED] px-4 py-2 text-xs font-semibold text-white"
+            >
+              Show All Courses
+            </button>
+          </div>
         ) : (
           <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
-            {featuredCourses.map((course) => (
+            {exploreFiltered.slice(0, 6).map((course) => (
               <CourseCard key={course.id} course={course} />
             ))}
           </div>
         )}
       </section>
 
-      {/* Recently Added Courses */}
+      {/* 3. Most Popular Courses */}
       <section className="border-t border-white/10 bg-[#080D1B]">
         <div className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-wider text-[#A855F7]">
-                Fresh Releases
+              <p className="text-xs font-semibold uppercase tracking-wider text-[#38BDF8]">
+                Featured Live Library
               </p>
               <h2 className="mt-1 font-display text-2xl font-bold text-white sm:text-3xl">
-                Recently Added Courses
+                Most Popular Courses
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/courses')}
+              className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#A855F7] hover:text-white transition-colors self-start sm:self-auto"
+            >
+              View All Live Courses
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
+            {popularCourses.map((course) => (
+              <CourseCard key={course.id} course={course} />
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* 4. Newly Added Courses */}
+      <section className="border-t border-white/10">
+        <div className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-[#A855F7]">
+                Latest Curriculum Additions
+              </p>
+              <h2 className="mt-1 font-display text-2xl font-bold text-white sm:text-3xl">
+                Newly Added Courses
               </h2>
             </div>
             <button
@@ -238,44 +423,113 @@ export function HomePage() {
           </div>
 
           <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
-            {recentCourses.map((course) => (
+            {newlyAddedCourses.map((course) => (
               <CourseCard key={course.id} course={course} />
             ))}
           </div>
         </div>
       </section>
 
-      {/* About Us */}
-      <section id="about" className="border-t border-white/10">
+      {/* 5, 6, 7, 8. Creator & AI Learning Skill Track Sections */}
+      {TRACK_SECTIONS.map((track, idx) => {
+        const Icon = track.icon;
+        const trackCourses = allCatalogCourses.filter(
+          (c) =>
+            c.category === track.category ||
+            (track.id === 'ai-learning' && c.category === 'AI Content Creation'),
+        );
+        if (!loading && trackCourses.length === 0) return null;
+
+        return (
+          <section
+            key={track.id}
+            id={track.id}
+            className={`border-t border-white/10 ${idx % 2 === 0 ? 'bg-[#080D1B]' : 'bg-[#060913]'}`}
+          >
+            <div className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+                <div>
+                  <p className={`inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider ${track.accent}`}>
+                    <Icon className="h-3.5 w-3.5" />
+                    {track.eyebrow}
+                  </p>
+                  <h2 className="mt-1 font-display text-2xl font-bold text-white sm:text-3xl">
+                    {track.title}
+                  </h2>
+                  <p className="mt-1.5 max-w-2xl text-sm text-slate-400">{track.subtitle}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExploreCategory(track.category);
+                    document.getElementById('explore-courses')?.scrollIntoView({ behavior: 'smooth' });
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-white self-start sm:self-auto"
+                >
+                  Filter {track.category}
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
+                {trackCourses.map((course) => (
+                  <CourseCard key={course.id} course={course} />
+                ))}
+              </div>
+            </div>
+          </section>
+        );
+      })}
+
+      {/* 9. Why Choose CourseX? */}
+      <section id="about" className="border-t border-white/10 bg-[#080D1B]">
         <div className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
           <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-center">
             <div className="lg:col-span-6 space-y-4">
               <p className="text-xs font-semibold uppercase tracking-wider text-[#38BDF8]">
-                About CourseX
+                Why Choose CourseX?
               </p>
               <h2 className="font-display text-2xl font-bold text-white sm:text-3xl">
-                Practical skills without inflated pricing
+                Structured Creator &amp; Tech Skills at ₹50
               </h2>
               <p className="text-base leading-relaxed text-slate-300">
                 {settings.about_text}
               </p>
               <div className="grid grid-cols-1 gap-4 pt-3 sm:grid-cols-2">
                 <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4">
-                  <Video className="h-5 w-5 text-[#38BDF8]" />
+                  <Sparkles className="h-5 w-5 text-[#38BDF8]" />
+                  <h3 className="mt-2 font-display text-sm font-semibold text-white">
+                    Simple Hindi &amp; English Modules
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                    Bite-sized 2–5 minute practical lessons designed for clarity on phones and desktops.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4">
+                  <Video className="h-5 w-5 text-[#A855F7]" />
                   <h3 className="mt-2 font-display text-sm font-semibold text-white">
                     Protected Lesson Streaming
                   </h3>
                   <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                    Lessons stream securely only to verified, enrolled student accounts with saved progress.
+                    Videos stream safely only to verified student accounts with resume-where-you-left-off support.
                   </p>
                 </div>
                 <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4">
-                  <ShieldCheck className="h-5 w-5 text-[#A855F7]" />
+                  <ShieldCheck className="h-5 w-5 text-[#38BDF8]" />
                   <h3 className="mt-2 font-display text-sm font-semibold text-white">
-                    Transparent UPI Verification
+                    Transparent famX Verification
                   </h3>
                   <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                    Direct ₹50 UPI payments via famX QR with manual UTR verification before unlocking.
+                    Direct ₹50 UPI payment via famX QR with screenshot &amp; UTR verification before unlocking.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4">
+                  <Layers className="h-5 w-5 text-[#A855F7]" />
+                  <h3 className="mt-2 font-display text-sm font-semibold text-white">
+                    Permanent Student Access
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                    Every approved course stays saved in your account under My Courses without recurring fees.
                   </p>
                 </div>
               </div>
@@ -291,13 +545,16 @@ export function HomePage() {
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[#7C3AED]/20 font-mono text-xs font-bold text-[#A855F7]">
                       1
                     </span>
-                    <span>Create your student account and pick any skill course at ₹50.</span>
+                    <span>Create your student account and pick any published skill course at ₹50.</span>
                   </li>
                   <li className="flex gap-3">
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[#7C3AED]/20 font-mono text-xs font-bold text-[#A855F7]">
                       2
                     </span>
-                    <span>Scan our official famX QR code or pay via UPI ID <span className="font-mono text-white">{settings.upi_id}</span>.</span>
+                    <span>
+                      Scan our official famX QR code or pay via UPI ID{' '}
+                      <span className="font-mono text-white">{settings.upi_id}</span>.
+                    </span>
                   </li>
                   <li className="flex gap-3">
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[#7C3AED]/20 font-mono text-xs font-bold text-[#A855F7]">
@@ -318,8 +575,8 @@ export function HomePage() {
         </div>
       </section>
 
-      {/* FAQ Section */}
-      <section id="faq" className="border-t border-white/10 bg-[#080D1B]">
+      {/* 10. Frequently Asked Questions */}
+      <section id="faq" className="border-t border-white/10">
         <div className="mx-auto max-w-4xl px-4 py-16 sm:px-6 lg:px-8">
           <div className="text-center">
             <p className="text-xs font-semibold uppercase tracking-wider text-[#A855F7]">
@@ -334,10 +591,7 @@ export function HomePage() {
             {FAQ_ITEMS.map((item, idx) => {
               const isOpen = openFaq === idx;
               return (
-                <div
-                  key={item.q}
-                  className="rounded-xl border border-white/10 bg-[#0B1120]"
-                >
+                <div key={item.q} className="rounded-xl border border-white/10 bg-[#0B1120]">
                   <button
                     type="button"
                     onClick={() => setOpenFaq(isOpen ? null : idx)}
@@ -363,8 +617,8 @@ export function HomePage() {
         </div>
       </section>
 
-      {/* Contact Us */}
-      <section id="contact" className="border-t border-white/10">
+      {/* 11. Contact Us */}
+      <section id="contact" className="border-t border-white/10 bg-[#080D1B]">
         <div className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
           <div className="grid grid-cols-1 gap-10 lg:grid-cols-12">
             <div className="lg:col-span-5 space-y-4">
@@ -470,7 +724,7 @@ export function HomePage() {
                 <button
                   type="submit"
                   disabled={contactStatus.type === 'submitting'}
-                  className="inline-flex min-h-[44px] items-center justify-center rounded-lg bg-[#7C3AED] px-6 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#6D28D9] disabled:opacity-60"
+                  className="inline-flex min-h-[44px] items-center justify-center rounded-lg bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-6 py-2.5 text-sm font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-60"
                 >
                   {contactStatus.type === 'submitting' ? 'Sending...' : 'Send Message'}
                 </button>

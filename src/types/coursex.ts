@@ -52,16 +52,21 @@ export interface CourseSummary {
   description: string;
   category: string;
   level: string;
+  language?: string;
   instructor_name: string;
   price_inr: number;
   thumbnail_url: string;
   is_featured: boolean;
   is_published?: boolean;
+  coming_soon?: boolean;
   created_at: string;
   lesson_count: number;
+  ready_lesson_count?: number;
   total_duration_seconds: number;
   enrolled?: boolean;
   student_count?: number;
+  sales_count?: number;
+  sales_revenue_inr?: number;
   what_you_learn?: string[];
   latest_payment?: PaymentRecord | null;
 }
@@ -78,6 +83,11 @@ export interface LessonItem {
   watched_seconds?: number;
   completed?: boolean;
   video_filename?: string;
+  video_status?: 'ready' | 'pending_upload';
+  script_text?: string;
+  production_plan?: string;
+  captions?: string[];
+  thumbnail_url?: string;
 }
 
 export interface EnrolledCourseItem {

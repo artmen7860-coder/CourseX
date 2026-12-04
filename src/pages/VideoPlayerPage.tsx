@@ -1,18 +1,29 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
+  Captions,
   CheckCircle2,
   Circle,
+  Loader2,
   Lock,
   Maximize,
+  Minimize,
   Pause,
   Play,
+  RotateCw,
+  ShieldCheck,
+  Volume1,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
-import { formatDuration } from '../lib/courseRules';
+import {
+  formatDuration,
+  formatWatermarkLabel,
+  getWatermarkPositionClass,
+} from '../lib/courseRules';
 import type { CourseSummary, LessonItem } from '../types/coursex';
 
 interface PlayerResponse {
@@ -26,6 +37,12 @@ interface PlayerResponse {
   };
 }
 
+interface PlaybackTokenResponse {
+  streamUrl: string;
+  expiresAt?: string;
+  expiresInSeconds?: number;
+}
+
 export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonIdParam?: number }) {
   const { user, authLoading, navigate } = useAuth();
   const [data, setData] = useState<PlayerResponse | null>(null);
@@ -35,14 +52,27 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
   const [activeLessonId, setActiveLessonId] = useState<number | null>(lessonIdParam || null);
   const [streamUrl, setStreamUrl] = useState<string>('');
   const [streamError, setStreamError] = useState<string>('');
+  const [tokenTtlMinutes, setTokenTtlMinutes] = useState<number>(5);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const resumeTimeRef = useRef<number | null>(null);
+  const shouldResumePlayRef = useRef<boolean>(false);
+  const retryAttemptsRef = useRef<number>(0);
+
   const [isPlaying, setIsPlaying] = useState(false);
+  const [hasPlaybackStarted, setHasPlaybackStarted] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isStreamLoading, setIsStreamLoading] = useState(true);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [bufferedPercent, setBufferedPercent] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [showCaptions, setShowCaptions] = useState(true);
+  const [watermarkStep, setWatermarkStep] = useState(0);
 
   const loadPlayerData = useCallback(async () => {
     setLoading(true);
@@ -71,30 +101,102 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
     loadPlayerData();
   }, [user, authLoading, loadPlayerData]);
 
+  // Rotate visible user watermark corner periodically across dark & bright frames
+  useEffect(() => {
+    if (!streamUrl) return;
+    const interval = window.setInterval(() => {
+      setWatermarkStep((prev) => (prev + 1) % 4);
+    }, 10000);
+    return () => window.clearInterval(interval);
+  }, [streamUrl]);
+
   const activeLesson = data?.lessons.find((l) => l.id === activeLessonId) || null;
+  const activeThumbnailUrl = activeLesson?.thumbnail_url || data?.course.thumbnail_url || '';
+
+  const fetchSignedPlayback = useCallback(
+    async (lessonId: number, preserveTime = false) => {
+      try {
+        if (preserveTime && videoRef.current) {
+          resumeTimeRef.current = videoRef.current.currentTime;
+          shouldResumePlayRef.current = !videoRef.current.paused;
+        }
+        const res = await apiRequest<PlaybackTokenResponse>(
+          `/api/lessons/${lessonId}/playback`,
+        );
+        setStreamUrl(res.streamUrl);
+        if (res.expiresInSeconds) {
+          setTokenTtlMinutes(Math.max(1, Math.round(res.expiresInSeconds / 60)));
+        }
+        setStreamError('');
+        return res.expiresInSeconds || 300;
+      } catch (err) {
+        setStreamUrl('');
+        setStreamError(err instanceof Error ? err.message : 'Unable to load video stream.');
+        return null;
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const syncFullscreen = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsFullscreen(Boolean(document.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    document.addEventListener('webkitfullscreenchange', syncFullscreen);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+      document.removeEventListener('webkitfullscreenchange', syncFullscreen);
+    };
+  }, []);
 
   useEffect(() => {
     if (!activeLesson || activeLesson.locked) {
       setStreamUrl('');
+      setIsStreamLoading(false);
       return;
     }
-    let active = true;
+    if (activeLesson.video_status === 'pending_upload') {
+      setStreamUrl('');
+      setIsStreamLoading(false);
+      setStreamError('Video file has not been uploaded for this lesson yet.');
+      return;
+    }
+
+    let cancelled = false;
+    let refreshTimer: number | undefined;
+    resumeTimeRef.current = null;
+    shouldResumePlayRef.current = false;
+    retryAttemptsRef.current = 0;
     setStreamError('');
     setIsPlaying(false);
-    apiRequest<{ streamUrl: string }>(`/api/lessons/${activeLesson.id}/playback`)
-      .then((res) => {
-        if (active) setStreamUrl(res.streamUrl);
-      })
-      .catch((err) => {
-        if (active) {
-          setStreamUrl('');
-          setStreamError(err instanceof Error ? err.message : 'Unable to load video stream.');
+    setHasPlaybackStarted(false);
+    setIsStreamLoading(true);
+    setIsBuffering(false);
+    setBufferedPercent(0);
+    setCurrentTime(0);
+    setDuration(0);
+
+    const scheduleRefresh = async (preserveTime: boolean) => {
+      const ttlSeconds = await fetchSignedPlayback(activeLesson.id, preserveTime);
+      if (cancelled || !ttlSeconds) return;
+      // Renew signed token silently ~45s before expiration
+      const refreshMs = Math.max(30_000, (ttlSeconds - 45) * 1000);
+      refreshTimer = window.setTimeout(() => {
+        if (!cancelled) {
+          scheduleRefresh(true);
         }
-      });
-    return () => {
-      active = false;
+      }, refreshMs);
     };
-  }, [activeLesson?.id, activeLesson?.locked]);
+
+    scheduleRefresh(false);
+
+    return () => {
+      cancelled = true;
+      if (refreshTimer) window.clearTimeout(refreshTimer);
+    };
+  }, [activeLesson?.id, activeLesson?.locked, activeLesson?.video_status, fetchSignedPlayback]);
 
   const saveProgress = useCallback(
     async (lessonId: number, watchedSeconds: number, completed: boolean) => {
@@ -133,11 +235,36 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
     [],
   );
 
+  const updateBufferedProgress = useCallback(() => {
+    const vid = videoRef.current;
+    if (!vid || !vid.duration || !Number.isFinite(vid.duration)) return;
+    if (vid.buffered.length === 0) {
+      setBufferedPercent(0);
+      return;
+    }
+    try {
+      let maxBufferedEnd = 0;
+      for (let i = 0; i < vid.buffered.length; i++) {
+        maxBufferedEnd = Math.max(maxBufferedEnd, vid.buffered.end(i));
+      }
+      const pct = Math.min(100, Math.max(0, Math.round((maxBufferedEnd / vid.duration) * 100)));
+      setBufferedPercent(pct);
+    } catch {
+      // ignore out-of-range buffered checks
+    }
+  }, []);
+
   const togglePlay = () => {
     const vid = videoRef.current;
     if (!vid) return;
     if (vid.paused) {
-      vid.play().catch(() => {});
+      setHasPlaybackStarted(true);
+      vid.play().catch((err) => {
+        if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') {
+          return;
+        }
+        setStreamError('Unable to start playback on this browser. Tap Retry Playback or check audio/video permissions.');
+      });
     } else {
       vid.pause();
     }
@@ -146,8 +273,27 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
   const toggleMute = () => {
     const vid = videoRef.current;
     if (!vid) return;
-    vid.muted = !vid.muted;
-    setIsMuted(vid.muted);
+    if (vid.muted || vid.volume === 0) {
+      const restoredVolume = volume > 0 ? volume : 0.8;
+      vid.muted = false;
+      vid.volume = restoredVolume;
+      setIsMuted(false);
+      setVolume(restoredVolume);
+    } else {
+      vid.muted = true;
+      setIsMuted(true);
+    }
+  };
+
+  const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const vid = videoRef.current;
+    const nextVolume = Math.min(1, Math.max(0, Number(e.target.value)));
+    setVolume(nextVolume);
+    setIsMuted(nextVolume === 0);
+    if (vid) {
+      vid.volume = nextVolume;
+      vid.muted = nextVolume === 0;
+    }
   };
 
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -169,14 +315,77 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
   };
 
   const handleFullscreen = () => {
-    const el = containerRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else {
-      el.requestFullscreen().catch(() => {});
+    const container = containerRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    const vid = videoRef.current as
+      | (HTMLVideoElement & {
+          webkitEnterFullscreen?: () => void;
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        })
+      | null;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+
+    if (document.fullscreenElement || doc.webkitFullscreenElement) {
+      if (document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      } else if (doc.webkitExitFullscreen) {
+        doc.webkitExitFullscreen();
+      }
+      return;
+    }
+
+    if (container?.requestFullscreen) {
+      container.requestFullscreen().catch(() => {
+        if (vid?.webkitEnterFullscreen) {
+          vid.webkitEnterFullscreen();
+        }
+      });
+    } else if (container?.webkitRequestFullscreen) {
+      container.webkitRequestFullscreen();
+    } else if (vid?.webkitEnterFullscreen) {
+      vid.webkitEnterFullscreen();
+    } else if (vid?.requestFullscreen) {
+      vid.requestFullscreen().catch(() => {});
     }
   };
+
+  const handleManualRetry = () => {
+    if (!activeLesson || activeLesson.locked) return;
+    retryAttemptsRef.current = 0;
+    setStreamError('');
+    setIsStreamLoading(true);
+    setIsBuffering(false);
+    fetchSignedPlayback(activeLesson.id, true);
+  };
+
+  const blockContextAndShortcuts = (e: React.MouseEvent | React.DragEvent) => {
+    e.preventDefault();
+  };
+
+  const handlePlayerKeyDown = (e: React.KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && ['s', 'u', 'p'].includes(e.key.toLowerCase())) {
+      e.preventDefault();
+    }
+  };
+
+  const watermarkText = useMemo(
+    () => formatWatermarkLabel(user?.email, user?.id),
+    [user?.email, user?.id],
+  );
+  const watermarkPosClass = getWatermarkPositionClass(watermarkStep);
+
+  const lessonCaptions = activeLesson?.captions || [];
+  const activeCaption = useMemo(() => {
+    if (lessonCaptions.length === 0) return '';
+    const total = duration || activeLesson?.duration_seconds || 180;
+    const slice = Math.max(4, total / lessonCaptions.length);
+    const idx = Math.min(lessonCaptions.length - 1, Math.floor(currentTime / slice));
+    return lessonCaptions[idx] || lessonCaptions[0];
+  }, [lessonCaptions, currentTime, duration, activeLesson?.duration_seconds]);
 
   if (authLoading || loading) {
     return (
@@ -262,7 +471,7 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
           <Lock className="mx-auto h-10 w-10 text-[#A855F7]" />
           <h2 className="font-display text-2xl font-bold text-white">Course Locked</h2>
           <p className="mx-auto max-w-lg text-sm text-slate-300">
-            Only approved students can watch lessons in this course. Complete your ₹50 famX UPI payment or wait for admin verification if you have already uploaded your payment screenshot.
+            Only approved students can watch lessons in this course. Complete your ₹{data.course.price_inr} famX UPI payment or wait for admin verification if you have already uploaded your payment screenshot.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
             <button
@@ -283,84 +492,262 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
         </div>
       ) : (
         <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Video Stage */}
+          {/* Protected Video Stage */}
           <div className="lg:col-span-8 space-y-4">
             <div
               ref={containerRef}
-              className="overflow-hidden rounded-xl border border-white/10 bg-black"
+              tabIndex={0}
+              onKeyDown={handlePlayerKeyDown}
+              onContextMenu={blockContextAndShortcuts}
+              onDragStart={blockContextAndShortcuts}
+              className="relative overflow-hidden rounded-xl border border-white/10 bg-black select-none focus:outline-none"
             >
               {activeLesson?.locked ? (
                 <div className="flex aspect-video flex-col items-center justify-center p-6 text-center">
                   <Lock className="h-10 w-10 text-[#A855F7] mb-3" />
                   <p className="text-base font-bold text-white">Lesson Locked</p>
-                  <p className="mt-1 text-xs text-slate-400">Purchase and unlock this course to watch.</p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Purchase and await admin payment approval to watch.
+                  </p>
                 </div>
               ) : streamError ? (
-                <div className="flex aspect-video flex-col items-center justify-center p-6 text-center">
-                  <p className="text-sm font-semibold text-rose-300">{streamError}</p>
+                <div className="flex aspect-video min-h-[260px] flex-col items-center justify-center gap-3 p-6 text-center bg-[#060913]">
+                  <AlertTriangle className="h-9 w-9 text-rose-400" />
+                  <p className="max-w-md text-sm font-semibold text-rose-200">{streamError}</p>
+                  <button
+                    type="button"
+                    onClick={handleManualRetry}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#7C3AED] px-4 py-2 text-xs font-semibold text-white hover:bg-[#6D28D9]"
+                  >
+                    <RotateCw className="h-3.5 w-3.5" />
+                    Retry Playback
+                  </button>
                 </div>
               ) : streamUrl ? (
-                <div className="relative">
-                  <video
-                    ref={videoRef}
-                    key={streamUrl}
-                    src={streamUrl}
-                    poster={data.course.thumbnail_url}
-                    controlsList="nodownload"
-                    playsInline
-                    onClick={togglePlay}
-                    onPlay={() => setIsPlaying(true)}
-                    onPause={() => {
-                      setIsPlaying(false);
-                      if (activeLesson && videoRef.current) {
-                        saveProgress(
-                          activeLesson.id,
-                          videoRef.current.currentTime,
-                          Boolean(activeLesson.completed),
-                        );
-                      }
-                    }}
-                    onLoadedMetadata={() => {
-                      const vid = videoRef.current;
-                      if (!vid || !activeLesson) return;
-                      setDuration(vid.duration || 0);
-                      vid.playbackRate = playbackRate;
-                      if (
-                        activeLesson.watched_seconds &&
-                        activeLesson.watched_seconds > 1 &&
-                        activeLesson.watched_seconds < (vid.duration || 9999) - 1
-                      ) {
-                        vid.currentTime = activeLesson.watched_seconds;
-                      }
-                    }}
-                    onTimeUpdate={() => {
-                      if (videoRef.current) {
-                        setCurrentTime(videoRef.current.currentTime);
-                      }
-                    }}
-                    onEnded={() => {
-                      setIsPlaying(false);
-                      if (activeLesson && videoRef.current) {
-                        saveProgress(activeLesson.id, videoRef.current.duration || 0, true);
-                      }
-                    }}
-                    className="aspect-video w-full bg-black cursor-pointer"
-                  />
-
-                  {/* Custom Sleek Player Controls */}
-                  <div className="border-t border-white/10 bg-[#080D1B] px-4 py-3 space-y-2">
-                    <input
-                      type="range"
-                      min={0}
-                      max={duration || 100}
-                      step={0.1}
-                      value={currentTime}
-                      onChange={handleSeek}
-                      aria-label="Seek video timeline"
-                      className="w-full accent-[#7C3AED] cursor-pointer"
+                <div className="relative flex flex-col">
+                  <div className="relative bg-black">
+                    <video
+                      ref={videoRef}
+                      key={streamUrl}
+                      src={streamUrl}
+                      poster={activeThumbnailUrl}
+                      preload="auto"
+                      controlsList="nodownload noplaybackrate"
+                      disablePictureInPicture
+                      disableRemotePlayback
+                      draggable={false}
+                      playsInline
+                      onContextMenu={blockContextAndShortcuts}
+                      onDragStart={blockContextAndShortcuts}
+                      onClick={togglePlay}
+                      onLoadStart={() => {
+                        setIsStreamLoading(true);
+                        setIsBuffering(false);
+                      }}
+                      onWaiting={() => setIsBuffering(true)}
+                      onPlaying={() => {
+                        setHasPlaybackStarted(true);
+                        setIsPlaying(true);
+                        setIsStreamLoading(false);
+                        setIsBuffering(false);
+                      }}
+                      onPlay={() => {
+                        setHasPlaybackStarted(true);
+                        setIsPlaying(true);
+                      }}
+                      onPause={() => {
+                        setIsPlaying(false);
+                        if (activeLesson && videoRef.current) {
+                          saveProgress(
+                            activeLesson.id,
+                            videoRef.current.currentTime,
+                            Boolean(activeLesson.completed),
+                          );
+                        }
+                      }}
+                      onProgress={updateBufferedProgress}
+                      onLoadedData={() => {
+                        setIsStreamLoading(false);
+                        setIsBuffering(false);
+                        updateBufferedProgress();
+                      }}
+                      onCanPlay={() => {
+                        setIsStreamLoading(false);
+                        setIsBuffering(false);
+                        updateBufferedProgress();
+                      }}
+                      onVolumeChange={() => {
+                        if (!videoRef.current) return;
+                        setIsMuted(videoRef.current.muted || videoRef.current.volume === 0);
+                        setVolume(videoRef.current.volume);
+                      }}
+                      onLoadedMetadata={() => {
+                        const vid = videoRef.current;
+                        if (!vid || !activeLesson) return;
+                        setDuration(vid.duration || 0);
+                        vid.playbackRate = playbackRate;
+                        vid.volume = volume;
+                        vid.muted = isMuted;
+                        setIsStreamLoading(false);
+                        updateBufferedProgress();
+                        if (resumeTimeRef.current !== null && resumeTimeRef.current > 0) {
+                          vid.currentTime = resumeTimeRef.current;
+                          resumeTimeRef.current = null;
+                          if (shouldResumePlayRef.current) {
+                            shouldResumePlayRef.current = false;
+                            vid.play().catch(() => {});
+                          }
+                        } else if (
+                          activeLesson.watched_seconds &&
+                          activeLesson.watched_seconds > 1 &&
+                          activeLesson.watched_seconds < (vid.duration || 9999) - 1
+                        ) {
+                          vid.currentTime = activeLesson.watched_seconds;
+                        }
+                      }}
+                      onTimeUpdate={() => {
+                        if (videoRef.current) {
+                          setCurrentTime(videoRef.current.currentTime);
+                          updateBufferedProgress();
+                        }
+                      }}
+                      onError={() => {
+                        const vid = videoRef.current;
+                        const mediaErrCode = vid?.error?.code;
+                        if (activeLesson && !activeLesson.locked && retryAttemptsRef.current < 1) {
+                          retryAttemptsRef.current += 1;
+                          fetchSignedPlayback(activeLesson.id, true);
+                          return;
+                        }
+                        setIsPlaying(false);
+                        setIsStreamLoading(false);
+                        setIsBuffering(false);
+                        if (mediaErrCode === 2) {
+                          setStreamError(
+                            'Network interruption while loading video stream. Check your internet connection and tap Retry Playback.',
+                          );
+                        } else if (mediaErrCode === 3) {
+                          setStreamError(
+                            'Video stream decoding failed on this device. Please tap Retry Playback or try updating your browser.',
+                          );
+                        } else if (mediaErrCode === 4) {
+                          setStreamError(
+                            'This video format or signed playback link could not be loaded by your browser. Tap Retry Playback to request a fresh link.',
+                          );
+                        } else {
+                          setStreamError(
+                            'Unable to play this video right now. Tap Retry Playback to refresh your secure access link.',
+                          );
+                        }
+                      }}
+                      onEnded={() => {
+                        setIsPlaying(false);
+                        if (activeLesson && videoRef.current) {
+                          saveProgress(activeLesson.id, videoRef.current.duration || 0, true);
+                        }
+                      }}
+                      className="aspect-video min-h-[240px] w-full max-h-[72vh] bg-black object-contain cursor-pointer select-none"
                     />
 
-                    <div className="flex items-center justify-between gap-3">
+                    {/* Pre-Playback Thumbnail Image (Uncropped until user clicks Play) */}
+                    {!hasPlaybackStarted && activeThumbnailUrl && (
+                      <img
+                        data-testid="video-preplay-thumbnail"
+                        src={activeThumbnailUrl}
+                        alt={activeLesson?.title || data.course.title}
+                        draggable={false}
+                        onClick={togglePlay}
+                        className="absolute inset-0 z-10 h-full w-full cursor-pointer bg-black object-contain select-none"
+                      />
+                    )}
+
+                    {/* Loading / Buffering Progress Overlay */}
+                    {(isBuffering || (hasPlaybackStarted && isStreamLoading)) && (
+                      <div
+                        data-testid="video-loading-indicator"
+                        className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-black/55 backdrop-blur-[1px]"
+                      >
+                        <Loader2 className="h-8 w-8 animate-spin text-[#A855F7]" />
+                        <span className="rounded-md bg-black/75 px-3 py-1 font-mono text-xs font-semibold text-white border border-white/10">
+                          {isStreamLoading ? 'Loading secure stream...' : 'Buffering video...'}
+                          {bufferedPercent > 0 ? ` (${bufferedPercent}% loaded)` : ''}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Center Play Overlay when paused */}
+                    {!isPlaying && !(hasPlaybackStarted && (isStreamLoading || isBuffering)) && (
+                      <button
+                        type="button"
+                        onClick={togglePlay}
+                        aria-label="Play lesson video"
+                        className="absolute inset-0 z-20 m-auto flex h-16 w-16 items-center justify-center rounded-full border border-white/25 bg-[#7C3AED]/95 text-white shadow-2xl transition-transform hover:scale-105 hover:bg-[#6D28D9]"
+                      >
+                        <Play className="ml-0.5 h-7 w-7 fill-current" />
+                      </button>
+                    )}
+
+                    {/* Personalized Dynamic Visible User Watermark */}
+                    <div
+                      data-testid="video-user-watermark"
+                      aria-hidden="true"
+                      className={`pointer-events-none select-none absolute z-20 rounded-md border border-white/15 bg-black/50 px-2.5 py-1 font-mono text-[11px] font-semibold tracking-wide text-white/75 backdrop-blur-[2px] transition-all duration-500 ${watermarkPosClass}`}
+                    >
+                      {watermarkText}
+                    </div>
+
+                    {/* Subtle Diagonal Secondary Center-Corner Security Watermark */}
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none select-none absolute inset-0 z-10 flex items-center justify-center overflow-hidden opacity-[0.09]"
+                    >
+                      <span className="-rotate-12 font-mono text-sm font-bold tracking-widest text-white sm:text-base">
+                        {watermarkText}
+                      </span>
+                    </div>
+
+                    {/* Optional On-Video Hindi Caption Overlay */}
+                    {showCaptions && activeCaption && (
+                      <div className="pointer-events-none select-none absolute bottom-3 left-1/2 z-20 -translate-x-1/2 max-w-[90%] rounded-md bg-black/75 px-3.5 py-1.5 text-center text-xs font-semibold text-white shadow-lg border border-white/10 sm:text-sm">
+                        {activeCaption}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Custom Player Controls (No Download Control) */}
+                  <div className="border-t border-white/10 bg-[#080D1B] px-3 py-3 space-y-2 sm:px-4">
+                    {/* Seek & Buffered Progress Track */}
+                    <div className="relative flex h-5 items-center">
+                      <div className="pointer-events-none absolute inset-x-0 h-1.5 overflow-hidden rounded-full bg-white/15">
+                        <div
+                          data-testid="video-buffered-bar"
+                          className="absolute inset-y-0 left-0 bg-[#38BDF8]/45 transition-all duration-300"
+                          style={{ width: `${bufferedPercent}%` }}
+                        />
+                        <div
+                          className="absolute inset-y-0 left-0 bg-gradient-to-r from-[#7C3AED] to-[#A855F7]"
+                          style={{
+                            width: `${
+                              duration > 0
+                                ? Math.min(100, Math.max(0, (currentTime / duration) * 100))
+                                : 0
+                            }%`,
+                          }}
+                        />
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={duration || 100}
+                        step={0.1}
+                        value={currentTime}
+                        onChange={handleSeek}
+                        aria-label="Seek video timeline"
+                        className="relative z-10 w-full appearance-none bg-transparent cursor-pointer [&::-webkit-slider-runnable-track]:bg-transparent [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:shadow [&::-moz-range-track]:bg-transparent [&::-moz-range-thumb]:h-3.5 [&::-moz-range-thumb]:w-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-white"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
@@ -371,21 +758,61 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
                           {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={toggleMute}
-                          aria-label={isMuted ? 'Unmute video' : 'Mute video'}
-                          className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0B1120] text-slate-200 hover:text-white"
-                        >
-                          {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-                        </button>
+                        <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0B1120] px-2 py-1">
+                          <button
+                            type="button"
+                            onClick={toggleMute}
+                            aria-label={isMuted ? 'Unmute video' : 'Mute video'}
+                            className="inline-flex h-7 w-7 items-center justify-center text-slate-200 hover:text-white"
+                          >
+                            {isMuted || volume === 0 ? (
+                              <VolumeX className="h-4 w-4" />
+                            ) : volume < 0.5 ? (
+                              <Volume1 className="h-4 w-4" />
+                            ) : (
+                              <Volume2 className="h-4 w-4" />
+                            )}
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={isMuted ? 0 : volume}
+                            onChange={handleVolumeChange}
+                            aria-label="Volume level"
+                            className="w-14 sm:w-20 accent-[#38BDF8] cursor-pointer"
+                          />
+                        </div>
 
                         <span className="font-mono text-xs text-slate-300 tabular-nums">
-                          {formatDuration(currentTime)} / {formatDuration(duration || activeLesson?.duration_seconds || 0)}
+                          {formatDuration(currentTime)} /{' '}
+                          {formatDuration(duration || activeLesson?.duration_seconds || 0)}
                         </span>
                       </div>
 
                       <div className="flex items-center gap-2">
+                        <span
+                          data-testid="video-buffer-percent"
+                          className="font-mono text-[11px] text-slate-400 tabular-nums"
+                        >
+                          {bufferedPercent}%<span className="hidden sm:inline"> buffered</span>
+                        </span>
+                        {lessonCaptions.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowCaptions((p) => !p)}
+                            aria-label={showCaptions ? 'Hide captions' : 'Show captions'}
+                            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition-colors ${
+                              showCaptions
+                                ? 'border-[#38BDF8]/50 bg-[#38BDF8]/15 text-[#38BDF8]'
+                                : 'border-white/10 bg-[#0B1120] text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            <Captions className="h-3.5 w-3.5" />
+                            <span className="hidden sm:inline">CC</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={cycleSpeed}
@@ -397,20 +824,39 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
                         <button
                           type="button"
                           onClick={handleFullscreen}
-                          aria-label="Toggle fullscreen"
+                          aria-label={isFullscreen ? 'Exit fullscreen' : 'Toggle fullscreen'}
                           className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0B1120] text-slate-200 hover:text-white"
                         >
-                          <Maximize className="h-4 w-4" />
+                          {isFullscreen ? (
+                            <Minimize className="h-4 w-4" />
+                          ) : (
+                            <Maximize className="h-4 w-4" />
+                          )}
                         </button>
                       </div>
                     </div>
                   </div>
                 </div>
               ) : (
-                <div className="flex aspect-video items-center justify-center text-sm text-slate-400">
-                  Loading protected video stream...
+                <div className="flex aspect-video min-h-[260px] flex-col items-center justify-center gap-2 text-sm text-slate-400">
+                  <Loader2 className="h-7 w-7 animate-spin text-[#A855F7]" />
+                  <span>Loading protected video stream...</span>
                 </div>
               )}
+            </div>
+
+            {/* Active Protection Disclosure */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#0B1120] px-4 py-2.5 text-xs text-slate-400">
+              <div className="flex items-start gap-2 text-slate-300">
+                <ShieldCheck className="mt-0.5 h-4 w-4 text-emerald-400 shrink-0" />
+                <span>
+                  Protected private stream · {tokenTtlMinutes}-min expiring link · No-download controls &amp; context-menu disabled · Watermarked for{' '}
+                  <strong className="font-mono text-white break-all">{watermarkText}</strong>
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Browser players cannot block OS/hardware screen recording
+              </span>
             </div>
 
             {/* Active Lesson Details & Complete Toggle */}
@@ -465,6 +911,29 @@ export function VideoPlayerPage({ slug, lessonIdParam }: { slug: string; lessonI
                     );
                   })()}
                 </div>
+              </div>
+            )}
+
+            {/* Video Captions Card */}
+            {lessonCaptions.length > 0 && (
+              <div className="rounded-xl border border-white/10 bg-[#0B1120] p-5 space-y-3">
+                <div className="flex items-center gap-2 text-sm font-bold text-white">
+                  <Captions className="h-4 w-4 text-[#38BDF8]" />
+                  <span>Video Highlights &amp; Hindi Captions</span>
+                </div>
+                <ol className="space-y-2">
+                  {lessonCaptions.map((caption, idx) => (
+                    <li
+                      key={`${idx}-${caption}`}
+                      className="flex items-start gap-3 rounded-lg border border-white/10 bg-[#060913] px-3.5 py-2.5 text-sm text-slate-200"
+                    >
+                      <span className="font-mono text-xs font-bold text-[#A855F7] mt-0.5">
+                        0{idx + 1}
+                      </span>
+                      <span>{caption}</span>
+                    </li>
+                  ))}
+                </ol>
               </div>
             )}
           </div>

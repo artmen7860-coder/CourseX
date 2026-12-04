@@ -49,14 +49,17 @@ export function signSessionToken(user: { id: number; email: string; role: UserRo
   return jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
 }
 
+export const MEDIA_TOKEN_TTL_SECONDS = 300;
+
 export function signMediaToken(uid: number, lid: number, cid: number): string {
-  const payload: MediaPayload = {
+  const payload: MediaPayload & { nonce: string } = {
     uid,
     lid,
     cid,
     type: 'media',
+    nonce: crypto.randomBytes(6).toString('hex'),
   };
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: '15m' });
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: MEDIA_TOKEN_TTL_SECONDS });
 }
 
 export function verifySessionToken(token: string): SessionPayload | null {

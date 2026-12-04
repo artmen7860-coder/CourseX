@@ -13,6 +13,12 @@ import {
   reorderIds,
   moveIdInOrder,
   deriveLessonTitleFromFilename,
+  canPublishCourse,
+  formatWatermarkLabel,
+  getWatermarkPositionClass,
+  parseLessonCaptions,
+  isValidVideoMagicHeader,
+  parseHttpRangeHeader,
 } from './courseRules';
 
 test('UPI constants match required CourseX famX defaults', () => {
@@ -88,3 +94,72 @@ test('deriveLessonTitleFromFilename cleans filenames into numbered lesson titles
   assert.equal(deriveLessonTitleFromFilename('', 3), '03. Video Lesson');
 });
 
+test('canPublishCourse blocks empty or pending-upload lessons and allows complete courses', () => {
+  assert.equal(canPublishCourse([]).allowed, false);
+  assert.equal(
+    canPublishCourse([
+      { video_status: 'ready', video_filename: 'lesson1.mp4' },
+      { video_status: 'pending_upload', video_filename: '' },
+    ]).allowed,
+    false,
+  );
+  assert.deepEqual(
+    canPublishCourse([
+      { video_status: 'ready', video_filename: 'lesson1.mp4' },
+      { video_status: 'ready', video_filename: 'lesson2.mp4' },
+    ]),
+    { allowed: true, readyCount: 2, totalCount: 2 },
+  );
+});
+
+test('formatWatermarkLabel and getWatermarkPositionClass produce visible user watermark labels', () => {
+  assert.equal(formatWatermarkLabel('student@coursex.in', 14), 'student@coursex.in • ID #14');
+  assert.equal(formatWatermarkLabel('', 14), 'Student ID #14');
+  assert.equal(formatWatermarkLabel('user@example.com', null), 'user@example.com');
+  assert.equal(getWatermarkPositionClass(0), 'top-3 left-3');
+  assert.equal(getWatermarkPositionClass(5), 'top-3 right-3');
+});
+
+test('parseLessonCaptions handles JSON arrays and newline text', () => {
+  assert.deepEqual(parseLessonCaptions('["First", " Second ", ""]'), ['First', 'Second']);
+  assert.deepEqual(parseLessonCaptions('Line 1\n\n Line 2 '), ['Line 1', 'Line 2']);
+  assert.deepEqual(parseLessonCaptions(''), []);
+});
+
+test('isValidVideoMagicHeader verifies MP4/MOV/WEBM headers and rejects non-video bytes', () => {
+  const mp4Bytes = Uint8Array.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]); // ftyp
+  const webmBytes = Uint8Array.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]); // EBML
+  const textBytes = Uint8Array.from([0x3c, 0x68, 0x74, 0x6d, 0x6c, 0x3e, 0x0a, 0x00]); // <html>
+  assert.equal(isValidVideoMagicHeader(mp4Bytes, '.mp4'), true);
+  assert.equal(isValidVideoMagicHeader(mp4Bytes, '.mov'), true);
+  assert.equal(isValidVideoMagicHeader(webmBytes, '.webm'), true);
+  assert.equal(isValidVideoMagicHeader(textBytes, '.mp4'), false);
+  assert.equal(isValidVideoMagicHeader(mp4Bytes, '.webm'), false);
+});
+
+test('parseHttpRangeHeader parses open-ended, bounded, suffix, and invalid ranges safely', () => {
+  const size = 37_197_488;
+  const chunk = 2 * 1024 * 1024;
+  assert.deepEqual(parseHttpRangeHeader(undefined, size, chunk), { kind: 'full' });
+  assert.deepEqual(parseHttpRangeHeader('bytes=0-', size, chunk), {
+    kind: 'partial',
+    start: 0,
+    end: chunk - 1,
+    chunkSize: chunk,
+  });
+  assert.deepEqual(parseHttpRangeHeader('bytes=100-499', size, chunk), {
+    kind: 'partial',
+    start: 100,
+    end: 499,
+    chunkSize: 400,
+  });
+  assert.deepEqual(parseHttpRangeHeader('bytes=-65536', size, chunk), {
+    kind: 'partial',
+    start: size - 65536,
+    end: size - 1,
+    chunkSize: 65536,
+  });
+  assert.deepEqual(parseHttpRangeHeader(`bytes=${size}-`, size, chunk), { kind: 'invalid' });
+  assert.deepEqual(parseHttpRangeHeader('bytes=500-100', size, chunk), { kind: 'invalid' });
+  assert.deepEqual(parseHttpRangeHeader('bytes=abc-def', size, chunk), { kind: 'invalid' });
+});

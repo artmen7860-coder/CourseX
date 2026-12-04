@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Captions,
   CheckCircle2,
   Clock,
   Lock,
@@ -89,6 +90,12 @@ export function CourseDetailsPage({ slug }: { slug: string }) {
           <div>
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
               <span className="font-semibold text-[#38BDF8]">{course.category}</span>
+              {course.language && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-medium text-slate-200">{course.language}</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span>{course.level}</span>
               <span aria-hidden="true">·</span>
@@ -131,6 +138,33 @@ export function CourseDetailsPage({ slug }: { slug: string }) {
             )}
           </div>
 
+          {/* Video Captions */}
+          {(() => {
+            const allCaptions = lessons.flatMap((l) => l.captions || []);
+            if (allCaptions.length === 0) return null;
+            return (
+              <div className="rounded-xl border border-white/10 bg-[#0B1120] p-6 space-y-3">
+                <div className="flex items-center gap-2">
+                  <Captions className="h-5 w-5 text-[#38BDF8]" />
+                  <h2 className="font-display text-lg font-bold text-white">Video Captions</h2>
+                </div>
+                <ol className="space-y-2.5">
+                  {allCaptions.map((cap, idx) => (
+                    <li
+                      key={`${idx}-${cap}`}
+                      className="flex items-start gap-3 rounded-lg border border-white/10 bg-[#060913] px-4 py-3 text-sm text-slate-200"
+                    >
+                      <span className="font-mono text-xs font-bold text-[#A855F7] mt-0.5">
+                        0{idx + 1}
+                      </span>
+                      <span>{cap}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            );
+          })()}
+
           {/* Syllabus */}
           <div className="rounded-xl border border-white/10 bg-[#0B1120] p-6">
             <div className="flex items-center justify-between gap-4 border-b border-white/10 pb-4">
@@ -144,45 +178,58 @@ export function CourseDetailsPage({ slug }: { slug: string }) {
               <p className="py-6 text-sm text-slate-400">Lessons are being prepared for this course.</p>
             ) : (
               <ul className="divide-y divide-white/10">
-                {lessons.map((lesson) => (
-                  <li key={lesson.id} className="flex items-center justify-between gap-4 py-4">
-                    <div className="flex items-start gap-3 min-w-0">
-                      {lesson.locked ? (
-                        <Lock
-                          className="mt-0.5 h-4 w-4 shrink-0 text-slate-400"
-                          aria-label="Locked lesson"
-                        />
-                      ) : (
-                        <PlayCircle
-                          className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400"
-                          aria-label="Unlocked lesson"
-                        />
-                      )}
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-white">{lesson.title}</p>
-                        {lesson.description && (
-                          <p className="mt-0.5 text-xs text-slate-400">{lesson.description}</p>
+                {lessons.map((lesson) => {
+                  const isPendingVideo = lesson.video_status === 'pending_upload';
+                  return (
+                    <li key={lesson.id} className="flex items-center justify-between gap-4 py-4">
+                      <div className="flex items-start gap-3 min-w-0">
+                        {isPendingVideo ? (
+                          <Clock
+                            className="mt-0.5 h-4 w-4 shrink-0 text-amber-300"
+                            aria-label="Video pending upload"
+                          />
+                        ) : lesson.locked ? (
+                          <Lock
+                            className="mt-0.5 h-4 w-4 shrink-0 text-slate-400"
+                            aria-label="Locked lesson"
+                          />
+                        ) : (
+                          <PlayCircle
+                            className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400"
+                            aria-label="Unlocked lesson"
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-white">{lesson.title}</p>
+                          {lesson.description && (
+                            <p className="mt-0.5 text-xs text-slate-400">{lesson.description}</p>
+                          )}
+                          {isPendingVideo && (
+                            <p className="mt-1 text-[11px] font-medium text-amber-300/90">
+                              Video upload in progress
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="inline-flex items-center gap-1 font-mono text-xs text-slate-400 tabular-nums">
+                          <Clock className="h-3.5 w-3.5" />
+                          {formatDuration(lesson.duration_seconds)}
+                        </span>
+                        {!lesson.locked && !isPendingVideo && (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/learn/${course.slug}/${lesson.id}`)}
+                            className="rounded-md bg-[#7C3AED]/20 px-2.5 py-1 text-xs font-semibold text-[#A855F7] hover:bg-[#7C3AED]/30"
+                          >
+                            Watch
+                          </button>
                         )}
                       </div>
-                    </div>
-
-                    <div className="flex items-center gap-3 shrink-0">
-                      <span className="inline-flex items-center gap-1 font-mono text-xs text-slate-400 tabular-nums">
-                        <Clock className="h-3.5 w-3.5" />
-                        {formatDuration(lesson.duration_seconds)}
-                      </span>
-                      {!lesson.locked && (
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/learn/${course.slug}/${lesson.id}`)}
-                          className="rounded-md bg-[#7C3AED]/20 px-2.5 py-1 text-xs font-semibold text-[#A855F7] hover:bg-[#7C3AED]/30"
-                        >
-                          Watch
-                        </button>
-                      )}
-                    </div>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -191,27 +238,44 @@ export function CourseDetailsPage({ slug }: { slug: string }) {
         {/* Sticky Purchase Sidebar */}
         <div className="lg:col-span-4">
           <div className="sticky top-24 overflow-hidden rounded-xl border border-white/10 bg-[#0B1120]">
-            <div className="aspect-[4/3] w-full bg-[#0F172A]">
+            <div className="aspect-video w-full bg-[#060913]">
               <img
                 src={course.thumbnail_url}
                 alt={course.title}
                 referrerPolicy="no-referrer"
-                className="h-full w-full object-cover"
+                className="h-full w-full object-contain"
               />
             </div>
 
             <div className="p-6 space-y-5">
               <div className="flex items-baseline justify-between">
                 <div>
-                  <span className="text-xs text-slate-400">One-Time Enrollment</span>
+                  <span className="text-xs text-slate-400">
+                    {course.is_published === false ? 'Launch Enrollment Fee' : 'One-Time Enrollment'}
+                  </span>
                   <p className="font-mono text-3xl font-extrabold text-white tabular-nums">
                     {formatInr(course.price_inr)}
                   </p>
                 </div>
-                <span className="text-xs font-medium text-[#38BDF8]">Lifetime Access</span>
+                <span className="text-xs font-medium text-[#38BDF8]">
+                  {course.is_published === false ? 'Coming Soon' : 'Lifetime Access'}
+                </span>
               </div>
 
-              {course.enrolled ? (
+              {course.is_published === false ? (
+                <div className="space-y-3">
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs leading-relaxed text-amber-200">
+                    This course syllabus is ready ({course.ready_lesson_count ?? 0}/{lessons.length} MP4 videos uploaded). Purchasing will open as soon as all video lessons are published by the CourseX admin.
+                  </div>
+                  <button
+                    type="button"
+                    disabled
+                    className="flex w-full min-h-[44px] items-center justify-center rounded-lg border border-white/15 bg-[#060913] px-5 py-2.5 text-sm font-semibold text-slate-400 cursor-not-allowed"
+                  >
+                    Awaiting Video Upload
+                  </button>
+                </div>
+              ) : course.enrolled ? (
                 <button
                   type="button"
                   onClick={() => navigate(`/learn/${course.slug}`)}
@@ -243,7 +307,7 @@ export function CourseDetailsPage({ slug }: { slug: string }) {
                   <button
                     type="button"
                     onClick={() => navigate(`/checkout/${course.slug}`)}
-                    className="flex w-full min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#7C3AED] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#6D28D9]"
+                    className="flex w-full min-h-[44px] items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-5 py-3 text-sm font-semibold text-white transition-opacity hover:opacity-90"
                   >
                     Buy Now — {formatInr(course.price_inr)}
                     <ArrowRight className="h-4 w-4" />

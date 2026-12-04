@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
+  <defs>
+    <linearGradient id="bgIg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#050814" />
+      <stop offset="55%" stop-color="#0D122A" />
+      <stop offset="100%" stop-color="#1E1038" />
+    </linearGradient>
+    <linearGradient id="accentIg" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#A855F7" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="phoneCard" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#131D3B" />
+      <stop offset="100%" stop-color="#080D1D" />
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="720" fill="url(#bgIg)" />
+
+  <!-- Grid -->
+  <g stroke="#A855F7" stroke-opacity="0.07" stroke-width="1">
+    <line x1="0" y1="144" x2="1280" y2="144" />
+    <line x1="0" y1="288" x2="1280" y2="288" />
+    <line x1="0" y1="432" x2="1280" y2="432" />
+    <line x1="0" y1="576" x2="1280" y2="576" />
+    <line x1="320" y1="0" x2="320" y2="720" />
+    <line x1="640" y1="0" x2="640" y2="720" />
+    <line x1="960" y1="0" x2="960" y2="720" />
+  </g>
+
+  <!-- Brand -->
+  <g transform="translate(72, 62)">
+    <rect width="46" height="46" rx="11" fill="url(#accentIg)" />
+    <path d="M16 14 L33 23 L16 32 Z" fill="#FFFFFF" />
+    <text x="64" y="33" font-family="Plus Jakarta Sans, sans-serif" font-size="28" font-weight="800" fill="#FFFFFF">CourseX</text>
+    <text x="200" y="32" font-family="Noto Sans Devanagari, sans-serif" font-size="20" font-weight="600" fill="#A855F7">· हिंदी मास्टरक्लास</text>
+  </g>
+
+  <!-- Left Title -->
+  <text x="72" y="210" font-family="Plus Jakarta Sans, sans-serif" font-size="24" font-weight="700" fill="#38BDF8" letter-spacing="1.5">INSTAGRAM GROWTH TRACK</text>
+  <text x="72" y="285" font-family="Plus Jakarta Sans, sans-serif" font-size="60" font-weight="800" fill="#FFFFFF">Instagram Growth</text>
+  <text x="72" y="362" font-family="Plus Jakarta Sans, sans-serif" font-size="60" font-weight="800" fill="url(#accentIg)">Masterclass</text>
+  <text x="72" y="432" font-family="Noto Sans Devanagari, sans-serif" font-size="30" font-weight="600" fill="#CBD5E1">प्रोफाइल ऑप्टिमाइजेशन, कंटेंट प्लानिंग और ग्रोथ</text>
+
+  <g transform="translate(72, 515)">
+    <rect width="540" height="118" rx="14" fill="url(#phoneCard)" stroke="#A855F7" stroke-opacity="0.3" />
+    <text x="28" y="46" font-family="Noto Sans Devanagari, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF">5 प्रैक्टिकल हिंदी वीडियो लेसन</text>
+    <text x="28" y="84" font-family="Plus Jakarta Sans, sans-serif" font-size="20" fill="#94A3B8">Bio Optimization · Content Calendar · Organic Reach</text>
+  </g>
+
+  <!-- Right Mobile Profile Mockup -->
+  <g transform="translate(735, 92)">
+    <rect width="450" height="545" rx="28" fill="url(#phoneCard)" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="2" />
+    <!-- Profile avatar & bio -->
+    <circle cx="88" cy="86" r="38" fill="url(#accentIg)" />
+    <circle cx="88" cy="86" r="32" fill="#0B1120" />
+    <path d="M76 74 L104 86 L76 98 Z" fill="#38BDF8" />
+
+    <rect x="148" y="58" width="210" height="20" rx="6" fill="#E2E8F0" fill-opacity="0.9" />
+    <rect x="148" y="92" width="255" height="13" rx="5" fill="#94A3B8" fill-opacity="0.5" />
+    <rect x="148" y="115" width="180" height="13" rx="5" fill="#38BDF8" fill-opacity="0.65" />
+
+    <!-- Content calendar 3x2 grid -->
+    <rect x="44" y="165" width="112" height="138" rx="12" fill="#060913" stroke="#7C3AED" stroke-opacity="0.5" />
+    <rect x="169" y="165" width="112" height="138" rx="12" fill="#060913" stroke="#38BDF8" stroke-opacity="0.5" />
+    <rect x="294" y="165" width="112" height="138" rx="12" fill="#060913" stroke="#A855F7" stroke-opacity="0.5" />
+
+    <rect x="44" y="318" width="112" height="138" rx="12" fill="#060913" stroke="#38BDF8" stroke-opacity="0.3" />
+    <rect x="169" y="318" width="112" height="138" rx="12" fill="#060913" stroke="#7C3AED" stroke-opacity="0.3" />
+    <rect x="294" y="318" width="112" height="138" rx="12" fill="#060913" stroke="#38BDF8" stroke-opacity="0.3" />
+
+    <!-- Play icons inside grid -->
+    <path d="M92 222 L114 234 L92 246 Z" fill="#A855F7" />
+    <path d="M217 222 L239 234 L217 246 Z" fill="#38BDF8" />
+    <path d="M342 222 L364 234 L342 246 Z" fill="#A855F7" />
+
+    <!-- Growth sparkline at bottom -->
+    <path d="M48 506 L130 492 L210 498 L296 474 L398 456" fill="none" stroke="url(#accentIg)" stroke-width="5" stroke-linecap="round" />
+    <circle cx="398" cy="456" r="7" fill="#38BDF8" />
+  </g>
+</svg>

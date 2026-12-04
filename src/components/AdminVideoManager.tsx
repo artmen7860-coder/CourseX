@@ -1,6 +1,20 @@
 import React, { useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Edit3, Plus, Save, Trash2, Upload, X } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Copy,
+  Edit3,
+  Eye,
+  FileText,
+  ImagePlus,
+  Plus,
+  Save,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { apiRequest, uploadFormDataWithProgress } from '../lib/api';
 import {
   deriveLessonTitleFromFilename,
   formatDuration,
@@ -58,16 +72,32 @@ export function AdminVideoManager({
   const [batchQueue, setBatchQueue] = useState<QueuedBatchVideo[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState('');
+  const [uploadPct, setUploadPct] = useState(0);
+
+  const [inlineUpload, setInlineUpload] = useState<{ lessonId: number; pct: number } | null>(null);
+  const [openScriptId, setOpenScriptId] = useState<number | null>(null);
+  const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const [editingLessonId, setEditingLessonId] = useState<number | null>(null);
   const [lessonEditForm, setLessonEditForm] = useState({
     title: '',
     description: '',
     durationSeconds: '180',
+    scriptText: '',
+    productionPlan: '',
+    captionsText: '',
     isFreePreview: false,
   });
   const [replacementVideo, setReplacementVideo] = useState<File | null>(null);
+  const [applyThumbToCourse, setApplyThumbToCourse] = useState(true);
+  const [uploadingThumbId, setUploadingThumbId] = useState<number | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+
+  const selectedCourse = courses.find((c) => c.id === selectedCourseId) || null;
+  const readyCount = lessons.filter(
+    (l) => l.video_status !== 'pending_upload' && Boolean(l.video_filename),
+  ).length;
+  const allLessonsReady = lessons.length > 0 && readyCount === lessons.length;
 
   const handleSelectBatchFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -122,7 +152,8 @@ export function AdminVideoManager({
       const startSort = lessons.length;
       for (let i = 0; i < batchQueue.length; i++) {
         const item = batchQueue[i];
-        setUploadStatus(`Uploading lesson ${i + 1} of ${batchQueue.length}: ${item.title}...`);
+        setUploadStatus(`Uploading lesson ${i + 1} of ${batchQueue.length}: ${item.title}`);
+        setUploadPct(0);
         const fd = new FormData();
         fd.append('title', item.title.trim());
         fd.append('description', item.description.trim());
@@ -131,13 +162,13 @@ export function AdminVideoManager({
         fd.append('isFreePreview', String(item.isFreePreview));
         fd.append('video', item.file);
 
-        await apiRequest(`/api/admin/courses/${selectedCourseId}/lessons`, {
-          method: 'POST',
-          body: fd,
+        await uploadFormDataWithProgress(`/api/admin/courses/${selectedCourseId}/lessons`, 'POST', fd, (pct) => {
+          setUploadPct(pct);
         });
       }
       setBatchQueue([]);
       setUploadStatus('');
+      setUploadPct(0);
       await onRefreshLessons(selectedCourseId);
       await onReloadAdminData();
       onFeedback({
@@ -152,6 +183,90 @@ export function AdminVideoManager({
     } finally {
       setUploading(false);
       setUploadStatus('');
+      setUploadPct(0);
+    }
+  };
+
+  const handleDirectUploadForLesson = async (lesson: LessonItem, file: File | null) => {
+    if (!file) return;
+    onFeedback(null);
+    setInlineUpload({ lessonId: lesson.id, pct: 0 });
+    try {
+      const secs = await detectDurationSeconds(file);
+      const fd = new FormData();
+      fd.append('title', lesson.title);
+      fd.append('description', lesson.description || '');
+      fd.append('durationSeconds', String(secs || lesson.duration_seconds || 180));
+      fd.append('isFreePreview', String(Boolean(lesson.is_free_preview)));
+      fd.append('video', file);
+
+      await uploadFormDataWithProgress(`/api/admin/lessons/${lesson.id}`, 'PUT', fd, (pct) => {
+        setInlineUpload({ lessonId: lesson.id, pct });
+      });
+
+      await onRefreshLessons(selectedCourseId);
+      await onReloadAdminData();
+      onFeedback({
+        type: 'ok',
+        text: `Video uploaded successfully for "${lesson.title}".`,
+      });
+    } catch (err) {
+      onFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to upload video file.',
+      });
+    } finally {
+      setInlineUpload(null);
+    }
+  };
+
+  const handleUploadThumbnailForLesson = async (
+    lesson: LessonItem,
+    file: File | null,
+    alsoCourse = true,
+  ) => {
+    if (!file) return;
+    onFeedback(null);
+    setUploadingThumbId(lesson.id);
+    try {
+      const fd = new FormData();
+      fd.append('thumbnail', file);
+      fd.append('applyToCourse', String(alsoCourse));
+      await uploadFormDataWithProgress(`/api/admin/lessons/${lesson.id}/thumbnail`, 'POST', fd);
+      await onRefreshLessons(selectedCourseId);
+      await onReloadAdminData();
+      onFeedback({
+        type: 'ok',
+        text: `Gallery thumbnail saved for "${lesson.title}".`,
+      });
+    } catch (err) {
+      onFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Thumbnail upload failed.',
+      });
+    } finally {
+      setUploadingThumbId(null);
+    }
+  };
+
+  const handlePublishCourseNow = async () => {
+    if (!selectedCourse) return;
+    onFeedback(null);
+    try {
+      await apiRequest(`/api/admin/courses/${selectedCourse.id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isPublished: true }),
+      });
+      await onReloadAdminData();
+      onFeedback({
+        type: 'ok',
+        text: `"${selectedCourse.title}" is now Published and open for ₹${selectedCourse.price_inr} purchases!`,
+      });
+    } catch (err) {
+      onFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to publish course.',
+      });
     }
   };
 
@@ -186,12 +301,18 @@ export function AdminVideoManager({
       fd.append('title', lessonEditForm.title.trim());
       fd.append('description', lessonEditForm.description.trim());
       fd.append('durationSeconds', lessonEditForm.durationSeconds || '180');
+      fd.append('scriptText', lessonEditForm.scriptText);
+      fd.append('productionPlan', lessonEditForm.productionPlan);
+      fd.append('captions', lessonEditForm.captionsText);
       fd.append('isFreePreview', String(lessonEditForm.isFreePreview));
       if (replacementVideo) fd.append('video', replacementVideo);
 
-      await apiRequest(`/api/admin/lessons/${lessonId}`, { method: 'PUT', body: fd });
+      await uploadFormDataWithProgress(`/api/admin/lessons/${lessonId}`, 'PUT', fd, (pct) => {
+        if (replacementVideo) setInlineUpload({ lessonId, pct });
+      });
       setEditingLessonId(null);
       setReplacementVideo(null);
+      setInlineUpload(null);
       await onRefreshLessons(selectedCourseId);
       await onReloadAdminData();
       onFeedback({ type: 'ok', text: 'Lesson updated.' });
@@ -219,42 +340,85 @@ export function AdminVideoManager({
     }
   };
 
+  const copyScript = (lesson: LessonItem) => {
+    const text = lesson.script_text || '';
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedId(lesson.id);
+    setTimeout(() => setCopiedId((prev) => (prev === lesson.id ? null : prev)), 2000);
+  };
+
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="font-display text-2xl font-bold text-white">Manage Video Lessons</h1>
+        <h1 className="font-display text-2xl font-bold text-white">Manage Video Lessons &amp; Hindi Scripts</h1>
         <p className="mt-1 text-sm text-slate-400">
-          Upload multiple protected video lessons, edit titles and notes, and arrange playback order.
+          Upload MP4, MOV, or WEBM lessons directly from your phone or computer, inspect Hindi lesson scripts, and publish courses once all videos are ready.
         </p>
       </div>
 
       <div className="rounded-xl border border-white/10 bg-[#0B1120] p-6 space-y-5">
-        <div>
-          <label htmlFor="v-course-select" className="block text-xs font-medium text-slate-300 mb-1.5">
-            Select Target Course
-          </label>
-          <select
-            id="v-course-select"
-            value={selectedCourseId}
-            onChange={(e) => onSelectCourseId(Number(e.target.value))}
-            className="w-full rounded-lg border border-white/15 bg-[#060913] px-3.5 py-2.5 text-sm text-white focus:border-[#7C3AED] focus:outline-none"
-          >
-            {courses.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.title} ({c.is_published ? 'Published' : 'Draft'} · {c.lesson_count} lessons)
-              </option>
-            ))}
-          </select>
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-end">
+          <div className="lg:col-span-8">
+            <label htmlFor="v-course-select" className="block text-xs font-medium text-slate-300 mb-1.5">
+              Select Target Course
+            </label>
+            <select
+              id="v-course-select"
+              value={selectedCourseId}
+              onChange={(e) => {
+                setEditingLessonId(null);
+                setOpenScriptId(null);
+                onSelectCourseId(Number(e.target.value));
+              }}
+              className="w-full rounded-lg border border-white/15 bg-[#060913] px-3.5 py-2.5 text-sm text-white focus:border-[#7C3AED] focus:outline-none"
+            >
+              {courses.map((c) => {
+                const rc = c.ready_lesson_count ?? c.lesson_count;
+                return (
+                  <option key={c.id} value={c.id}>
+                    {c.title} ({c.is_published ? 'Published' : 'Draft'} · {rc}/{c.lesson_count} Videos Ready)
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          {selectedCourse && (
+            <div className="lg:col-span-4 flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#060913] px-3.5 py-2">
+              <div>
+                <p className="text-[11px] text-slate-400">Video Readiness</p>
+                <p className={`font-mono text-xs font-bold ${allLessonsReady ? 'text-emerald-400' : 'text-amber-300'}`}>
+                  {readyCount}/{lessons.length} MP4 Ready
+                </p>
+              </div>
+              {!selectedCourse.is_published ? (
+                <button
+                  type="button"
+                  onClick={handlePublishCourseNow}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#7C3AED] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#6D28D9]"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  Publish
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-400">
+                  <CheckCircle2 className="h-4 w-4" />
+                  Live
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         <form onSubmit={handleUploadBatch} className="space-y-4 border-t border-white/10 pt-4">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="font-display text-base font-bold text-white">
-                Batch Upload Video Lessons
+                Add New Video Lessons (Batch Upload)
               </h2>
               <p className="text-xs text-slate-400">
-                Select one or more MP4, WEBM, or MOV files (max 250MB each).
+                Or use the direct &ldquo;Upload MP4&rdquo; button on any existing planned lesson below.
               </p>
             </div>
             <label
@@ -268,7 +432,7 @@ export function AdminVideoManager({
                 id="v-file-batch"
                 type="file"
                 multiple
-                accept="video/mp4,video/webm,video/quicktime"
+                accept="video/mp4,video/quicktime,video/webm,video/*,.mp4,.mov,.webm"
                 onChange={(e) => handleSelectBatchFiles(e.target.files)}
                 className="sr-only"
               />
@@ -397,7 +561,7 @@ export function AdminVideoManager({
                       onChange={(e) =>
                         setBatchQueue((prev) =>
                           prev.map((b) =>
-                            b.tempId === item.tempId ? { ...b, isFreePreview: e.target.checked } : b,
+                            b.tempId === item.tempId ? { ...qCheck(b, e.target.checked) } : b,
                           ),
                         )
                       }
@@ -411,7 +575,18 @@ export function AdminVideoManager({
           )}
 
           {uploadStatus && (
-            <p className="text-xs font-medium text-[#38BDF8]">{uploadStatus}</p>
+            <div className="rounded-lg border border-[#38BDF8]/30 bg-[#38BDF8]/10 px-4 py-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-medium text-[#38BDF8]">
+                <span>{uploadStatus}</span>
+                <span className="font-mono">{uploadPct}%</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#060913]">
+                <div
+                  className="h-full bg-gradient-to-r from-[#38BDF8] to-[#7C3AED] transition-all"
+                  style={{ width: `${uploadPct}%` }}
+                />
+              </div>
+            </div>
           )}
 
           <button
@@ -421,31 +596,35 @@ export function AdminVideoManager({
           >
             <Plus className="h-4 w-4" />
             {uploading
-              ? 'Uploading Videos...'
+              ? `Uploading (${uploadPct}%)...`
               : batchQueue.length > 1
                 ? `Upload ${batchQueue.length} Video Lessons`
-                : 'Upload Video Lesson'}
+                : 'Upload New Video Lesson'}
           </button>
         </form>
       </div>
 
-      {/* Course Lessons List with Reorder + Edit + Delete */}
+      {/* Course Lessons List with Direct MP4 Upload + Hindi Script + Reorder + Edit */}
       <div className="rounded-xl border border-white/10 bg-[#0B1120] p-6 space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="font-display text-base font-bold text-white">
-            Course Lessons ({lessons.length})
+            Course Lessons ({readyCount}/{lessons.length} Videos Uploaded)
           </h2>
-          <span className="text-xs text-slate-400">Move Up / Down to arrange playlist order</span>
+          <span className="text-xs text-slate-400">Upload MP4, inspect Hindi script, or reorder</span>
         </div>
 
         {lessons.length === 0 ? (
-          <p className="text-sm text-slate-400">No video lessons uploaded for this course yet.</p>
+          <p className="text-sm text-slate-400">No video lessons added to this course yet.</p>
         ) : (
           <ul className="divide-y divide-white/10">
             {lessons.map((l, idx) => {
               const isEditingThis = editingLessonId === l.id;
+              const isScriptOpen = openScriptId === l.id;
+              const isPendingUpload = l.video_status === 'pending_upload' || !l.video_filename;
+              const isUploadingThis = inlineUpload?.lessonId === l.id;
+
               return (
-                <li key={l.id} className="py-3.5 space-y-3">
+                <li key={l.id} className="py-4 space-y-3">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0">
                       <p className="text-sm font-semibold text-white">
@@ -455,13 +634,76 @@ export function AdminVideoManager({
                       {l.description && (
                         <p className="mt-0.5 text-xs text-slate-400 line-clamp-1">{l.description}</p>
                       )}
-                      <p className="mt-0.5 text-xs text-slate-400 font-mono tabular-nums">
-                        Order #{l.sort_order} · {formatDuration(l.duration_seconds)} · {l.video_filename}
-                        {l.is_free_preview ? ' · Free Preview' : ''}
+                      <p className="mt-1 text-xs font-mono tabular-nums flex flex-wrap items-center gap-2">
+                        <span className="text-slate-400">
+                          Order #{l.sort_order} · {formatDuration(l.duration_seconds)}
+                        </span>
+                        <span className="text-slate-600">·</span>
+                        {isPendingUpload ? (
+                          <span className="text-amber-300 font-semibold">Pending Video Upload</span>
+                        ) : (
+                          <span className="text-emerald-400">Ready ({l.video_filename})</span>
+                        )}
+                        {l.is_free_preview ? (
+                          <span className="text-[#38BDF8]">· Free Preview</span>
+                        ) : null}
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <label
+                        className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                          isPendingUpload
+                            ? 'bg-[#7C3AED] text-white hover:bg-[#6D28D9]'
+                            : 'border border-[#38BDF8]/40 bg-[#38BDF8]/10 text-[#38BDF8] hover:bg-[#38BDF8]/20'
+                        }`}
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        {isUploadingThis
+                          ? `${inlineUpload.pct}%`
+                          : isPendingUpload
+                            ? 'Upload MP4'
+                            : 'Replace MP4'}
+                        <input
+                          type="file"
+                          accept="video/mp4,video/quicktime,video/webm,video/*,.mp4,.mov,.webm"
+                          disabled={isUploadingThis}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null;
+                            e.target.value = '';
+                            handleDirectUploadForLesson(l, f);
+                          }}
+                          className="sr-only"
+                        />
+                      </label>
+
+                      <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#A855F7]/40 bg-[#A855F7]/15 px-2.5 text-xs font-semibold text-[#C084FC] hover:bg-[#A855F7]/25">
+                        <ImagePlus className="h-3.5 w-3.5" />
+                        {uploadingThumbId === l.id ? 'Uploading...' : 'Thumbnail'}
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/*"
+                          disabled={uploadingThumbId === l.id}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null;
+                            e.target.value = '';
+                            handleUploadThumbnailForLesson(l, f, true);
+                          }}
+                          className="sr-only"
+                        />
+                      </label>
+
+                      {(l.script_text || l.production_plan) && (
+                        <button
+                          type="button"
+                          onClick={() => setOpenScriptId(isScriptOpen ? null : l.id)}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/15 px-2.5 text-xs font-semibold text-[#A855F7] hover:border-[#A855F7]/50"
+                        >
+                          <FileText className="h-3.5 w-3.5" />
+                          Hindi Script
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         disabled={idx === 0}
@@ -492,6 +734,9 @@ export function AdminVideoManager({
                               title: l.title,
                               description: l.description || '',
                               durationSeconds: String(l.duration_seconds || 180),
+                              scriptText: l.script_text || '',
+                              productionPlan: l.production_plan || '',
+                              captionsText: (l.captions || []).join('\n'),
                               isFreePreview: Boolean(l.is_free_preview),
                             });
                             setReplacementVideo(null);
@@ -513,6 +758,50 @@ export function AdminVideoManager({
                       </button>
                     </div>
                   </div>
+
+                  {isUploadingThis && (
+                    <div className="space-y-1">
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#060913]">
+                        <div
+                          className="h-full bg-gradient-to-r from-[#38BDF8] to-[#7C3AED] transition-all"
+                          style={{ width: `${inlineUpload.pct}%` }}
+                        />
+                      </div>
+                      <p className="font-mono text-[11px] text-[#38BDF8]">
+                        Uploading MP4... {inlineUpload.pct}%
+                      </p>
+                    </div>
+                  )}
+
+                  {isScriptOpen && (
+                    <div className="rounded-lg border border-[#A855F7]/25 bg-[#060913] p-4 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#A855F7]">
+                          Hindi Spoken Script &amp; Production Plan
+                        </span>
+                        {l.script_text && (
+                          <button
+                            type="button"
+                            onClick={() => copyScript(l)}
+                            className="inline-flex items-center gap-1.5 rounded border border-white/15 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:text-white"
+                          >
+                            <Copy className="h-3 w-3" />
+                            {copiedId === l.id ? 'Copied!' : 'Copy Hindi Script'}
+                          </button>
+                        )}
+                      </div>
+                      {l.production_plan && (
+                        <p className="text-xs text-[#38BDF8]">
+                          <strong>Visual / Screen Plan:</strong> {l.production_plan}
+                        </p>
+                      )}
+                      {l.script_text && (
+                        <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-200">
+                          {l.script_text}
+                        </pre>
+                      )}
+                    </div>
+                  )}
 
                   {isEditingThis && (
                     <div className="rounded-lg border border-white/10 bg-[#060913] p-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -568,17 +857,94 @@ export function AdminVideoManager({
                           className="w-full rounded-lg border border-white/15 bg-[#0B1120] px-3 py-2 text-xs text-white focus:border-[#7C3AED] focus:outline-none"
                         />
                       </div>
+                      <div className="sm:col-span-2">
+                        <label
+                          htmlFor={`vm-edit-script-${l.id}`}
+                          className="block text-[11px] font-medium text-slate-300 mb-1"
+                        >
+                          Hindi Script
+                        </label>
+                        <textarea
+                          id={`vm-edit-script-${l.id}`}
+                          rows={4}
+                          value={lessonEditForm.scriptText}
+                          onChange={(e) =>
+                            setLessonEditForm((p) => ({ ...p, scriptText: e.target.value }))
+                          }
+                          className="w-full rounded-lg border border-white/15 bg-[#0B1120] px-3 py-2 text-xs text-white focus:border-[#7C3AED] focus:outline-none"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label
+                          htmlFor={`vm-edit-captions-${l.id}`}
+                          className="block text-[11px] font-medium text-slate-300 mb-1"
+                        >
+                          Video Captions (one per line)
+                        </label>
+                        <textarea
+                          id={`vm-edit-captions-${l.id}`}
+                          rows={3}
+                          value={lessonEditForm.captionsText}
+                          onChange={(e) =>
+                            setLessonEditForm((p) => ({ ...p, captionsText: e.target.value }))
+                          }
+                          placeholder="बिना पैसे खर्च किए AI Animation वीडियो बनाना सीखें!"
+                          className="w-full rounded-lg border border-white/15 bg-[#0B1120] px-3 py-2 text-xs text-white focus:border-[#7C3AED] focus:outline-none"
+                        />
+                      </div>
+                      <div className="sm:col-span-2 rounded-lg border border-white/10 bg-[#0B1120] p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-slate-300">
+                            Video Thumbnail (Phone Gallery Upload)
+                          </span>
+                          <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={applyThumbToCourse}
+                              onChange={(e) => setApplyThumbToCourse(e.target.checked)}
+                              className="accent-[#7C3AED]"
+                            />
+                            Also update Course Card
+                          </label>
+                        </div>
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                          {(l.thumbnail_url || selectedCourse?.thumbnail_url) && (
+                            <img
+                              src={l.thumbnail_url || selectedCourse?.thumbnail_url}
+                              alt={l.title}
+                              className="h-16 w-28 shrink-0 rounded-md border border-white/10 bg-black object-contain"
+                            />
+                          )}
+                          <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border border-[#A855F7]/40 bg-[#A855F7]/15 px-3.5 py-2 text-xs font-semibold text-[#C084FC] hover:bg-[#A855F7]/25">
+                            <ImagePlus className="h-4 w-4" />
+                            {uploadingThumbId === l.id
+                              ? 'Uploading Thumbnail...'
+                              : 'Choose Thumbnail from Gallery'}
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp,image/*"
+                              disabled={uploadingThumbId === l.id}
+                              onChange={(e) => {
+                                const f = e.target.files?.[0] || null;
+                                e.target.value = '';
+                                handleUploadThumbnailForLesson(l, f, applyThumbToCourse);
+                              }}
+                              className="sr-only"
+                            />
+                          </label>
+                        </div>
+                      </div>
                       <div>
                         <label
                           htmlFor={`vm-edit-file-${l.id}`}
                           className="block text-[11px] font-medium text-slate-300 mb-1"
                         >
-                          Replace Video File (Optional)
+                          Attach / Replace Video File (MP4, MOV, WEBM)
                         </label>
                         <input
                           id={`vm-edit-file-${l.id}`}
                           type="file"
-                          accept="video/mp4,video/webm,video/quicktime"
+                          accept="video/mp4,video/quicktime,video/webm,video/*,.mp4,.mov,.webm"
                           onChange={(e) => setReplacementVideo(e.target.files?.[0] || null)}
                           className="w-full rounded-lg border border-white/15 bg-[#0B1120] px-2.5 py-1.5 text-[11px] text-slate-300"
                         />
@@ -615,4 +981,8 @@ export function AdminVideoManager({
       </div>
     </div>
   );
+}
+
+function qCheck(b: QueuedBatchVideo, checked: boolean): QueuedBatchVideo {
+  return { ...b, isFreePreview: checked };
 }

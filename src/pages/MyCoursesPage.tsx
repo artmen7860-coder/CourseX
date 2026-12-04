@@ -224,7 +224,7 @@ export function MyCoursesPage() {
                   src={course.thumbnail_url}
                   alt={course.title}
                   referrerPolicy="no-referrer"
-                  className="aspect-[4/3] w-full object-cover"
+                  className="aspect-video w-full object-cover"
                 />
                 <div className="flex flex-1 flex-col p-5">
                   <p className="text-xs text-[#38BDF8] font-medium">
