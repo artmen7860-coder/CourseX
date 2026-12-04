@@ -4,12 +4,14 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_COURSE_PRICE_INR,
   FAMX_QR_IMAGE_PATH,
   PUBLIC_ONLY_COURSE_SLUG,
   UPI_ID,
 } from '../lib/courseRules.ts';
+import { hasBundledMediaFallback } from './bundledMediaVault.ts';
 import { HINDI_COURSES_SEED } from './hindiCoursesSeed.ts';
 
 export const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
@@ -26,8 +28,16 @@ export const STORAGE_DIR = process.env.COURSEX_STORAGE_DIR
     ? path.join(os.tmpdir(), 'coursex-storage')
     : path.resolve(process.cwd(), 'storage');
 
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const VIDEOS_DIR = path.resolve(STORAGE_DIR, 'videos');
 export const BUNDLED_VIDEOS_DIR = path.resolve(process.cwd(), 'server_assets', 'videos');
+const BUNDLED_VIDEO_SEARCH_DIRS = Array.from(
+  new Set([
+    BUNDLED_VIDEOS_DIR,
+    path.resolve(SERVER_DIR, '../../server_assets/videos'),
+    path.resolve(SERVER_DIR, '../server_assets/videos'),
+  ]),
+);
 export const SCREENSHOTS_DIR = path.resolve(STORAGE_DIR, 'screenshots');
 export const THUMBNAILS_DIR = path.resolve(STORAGE_DIR, 'thumbnails');
 
@@ -52,9 +62,11 @@ export function resolveLessonVideoPath(unsafeFilename: string): string | null {
   if (storageCandidate && fs.existsSync(storageCandidate) && fs.statSync(storageCandidate).size > 0) {
     return storageCandidate;
   }
-  const bundledCandidate = resolveConfinedPath(BUNDLED_VIDEOS_DIR, unsafeFilename);
-  if (bundledCandidate && fs.existsSync(bundledCandidate) && fs.statSync(bundledCandidate).size > 0) {
-    return bundledCandidate;
+  for (const dir of BUNDLED_VIDEO_SEARCH_DIRS) {
+    const bundledCandidate = resolveConfinedPath(dir, unsafeFilename);
+    if (bundledCandidate && fs.existsSync(bundledCandidate) && fs.statSync(bundledCandidate).size > 0) {
+      return bundledCandidate;
+    }
   }
   return null;
 }
@@ -676,7 +688,8 @@ function ensureAiAnimationCourseSeed(): void {
     }
   }
 
-  const videoReady = Boolean(resolveLessonVideoPath(vaultFilename));
+  const videoReady =
+    Boolean(resolveLessonVideoPath(vaultFilename)) || hasBundledMediaFallback(vaultFilename);
   const existing = db
     .prepare('SELECT id, thumbnail_url, is_featured, is_pinned, is_published FROM courses WHERE slug = ?')
     .get(targetSlug) as
@@ -697,13 +710,12 @@ function ensureAiAnimationCourseSeed(): void {
          SET is_featured = 1,
              is_pinned = 1,
              thumbnail_url = ?,
-             is_published = CASE WHEN ? = 1 AND ? > 0 THEN 1 ELSE is_published END,
+             is_published = CASE WHEN ? = 1 THEN 1 ELSE is_published END,
              updated_at = datetime('now')
          WHERE id = ?`,
       ).run(
         needsThumbFix ? uploadedThumbnailUrl : existing.thumbnail_url,
         videoReady ? 1 : 0,
-        missingVideoLessons.length,
         existing.id,
       );
 

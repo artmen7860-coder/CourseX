@@ -13,6 +13,7 @@ import {
   canTransitionPaymentStatus,
   canWatchLesson,
   DEFAULT_COURSE_PRICE_INR,
+  DEFAULT_VIDEO_CHUNK_BYTES,
   FAMX_QR_IMAGE_PATH,
   filterPublicCourses,
   isValidVideoMagicHeader,
@@ -36,6 +37,11 @@ import {
   verifyMediaToken,
   type AuthenticatedRequest,
 } from './src/server/auth.ts';
+import {
+  getBundledMediaVaultEntry,
+  hasBundledMediaFallback,
+  unmaskVaultBuffer,
+} from './src/server/bundledMediaVault.ts';
 import {
   db,
   getSiteSettings,
@@ -68,7 +74,9 @@ function verifyCoursePublishReadiness(courseId: number) {
 
   const verifiedLessons = lessons.map((l) => {
     const resolved = l.video_filename ? resolveLessonVideoPath(l.video_filename) : null;
-    const fileExists = Boolean(resolved && fs.existsSync(resolved) && fs.statSync(resolved).size > 0);
+    const fileExists =
+      Boolean(resolved && fs.existsSync(resolved) && fs.statSync(resolved).size > 0) ||
+      Boolean(l.video_filename && hasBundledMediaFallback(l.video_filename));
     return {
       video_filename: fileExists ? l.video_filename : '',
       video_status: fileExists && l.video_status === 'ready' ? 'ready' : 'pending_upload',
@@ -897,12 +905,13 @@ app.get('/api/lessons/:lessonId/playback', requireAuth, (req: AuthenticatedReque
   }
 
   const videoPath = lesson.video_filename ? resolveLessonVideoPath(lesson.video_filename) : null;
-  if (
-    lesson.video_status !== 'ready' ||
-    !videoPath ||
-    !fs.existsSync(videoPath) ||
-    fs.statSync(videoPath).size === 0
-  ) {
+  const hasDiskVideo = Boolean(
+    videoPath && fs.existsSync(videoPath) && fs.statSync(videoPath).size > 0,
+  );
+  const vaultEntry =
+    !hasDiskVideo && lesson.video_filename ? getBundledMediaVaultEntry(lesson.video_filename) : null;
+
+  if (lesson.video_status !== 'ready' || (!hasDiskVideo && !vaultEntry)) {
     res.status(404).json({ error: 'Video file has not been uploaded for this lesson yet.' });
     return;
   }
@@ -940,7 +949,24 @@ app.options('/api/videos/stream', (req, res) => {
   res.status(204).end();
 });
 
-app.get('/api/videos/stream', (req, res) => {
+function buildSameOriginAssetUrl(req: express.Request, publicPath: string): string | null {
+  const rawHost = String(
+    req.headers['x-forwarded-host'] || req.headers.host || process.env.VERCEL_URL || '',
+  )
+    .split(',')[0]
+    .trim();
+  if (!rawHost || !/^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost)) {
+    return null;
+  }
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto = rawProto === 'http' ? 'http' : 'https';
+  return `${proto}://${rawHost}${publicPath}`;
+}
+
+app.get('/api/videos/stream', async (req, res) => {
   applyVideoStreamCorsHeaders(req, res);
 
   const token = String(req.query.token || '');
@@ -981,26 +1007,14 @@ app.get('/api/videos/stream', (req, res) => {
   }
 
   const videoPath = lesson.video_filename ? resolveLessonVideoPath(lesson.video_filename) : null;
-  if (lesson.video_status !== 'ready' || !videoPath || !fs.existsSync(videoPath)) {
+  const hasDiskVideo = Boolean(videoPath && fs.existsSync(videoPath) && fs.statSync(videoPath).size > 0);
+  const vaultEntry =
+    !hasDiskVideo && lesson.video_filename ? getBundledMediaVaultEntry(lesson.video_filename) : null;
+
+  if (lesson.video_status !== 'ready' || (!hasDiskVideo && !vaultEntry)) {
     res.status(404).json({ error: 'Video file missing on server.' });
     return;
   }
-
-  const stat = fs.statSync(videoPath);
-  const fileSize = stat.size;
-  if (fileSize === 0) {
-    res.status(404).json({ error: 'Video file is empty.' });
-    return;
-  }
-  const ext = path.extname(videoPath).toLowerCase();
-  const contentType =
-    ext === '.webm'
-      ? 'video/webm'
-      : ext === '.mov'
-        ? 'video/quicktime'
-        : ext === '.m4v'
-          ? 'video/x-m4v'
-          : 'video/mp4';
 
   res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
@@ -1010,24 +1024,63 @@ app.get('/api/videos/stream', (req, res) => {
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Accept-Ranges', 'bytes');
 
-  const parsedRange = parseHttpRangeHeader(req.headers.range, fileSize);
-  if (parsedRange.kind === 'invalid') {
-    res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-    return;
-  }
+  if (hasDiskVideo && videoPath) {
+    const stat = fs.statSync(videoPath);
+    const fileSize = stat.size;
+    const ext = path.extname(videoPath).toLowerCase();
+    const contentType =
+      ext === '.webm'
+        ? 'video/webm'
+        : ext === '.mov'
+          ? 'video/quicktime'
+          : ext === '.m4v'
+            ? 'video/x-m4v'
+            : 'video/mp4';
 
-  if (parsedRange.kind === 'partial') {
-    const { start, end, chunkSize } = parsedRange;
-    res.writeHead(206, {
-      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-      'Content-Length': chunkSize,
+    const parsedRange = parseHttpRangeHeader(req.headers.range, fileSize);
+    if (parsedRange.kind === 'invalid') {
+      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+      return;
+    }
+
+    if (parsedRange.kind === 'partial' || IS_SERVERLESS) {
+      const start = parsedRange.kind === 'partial' ? parsedRange.start : 0;
+      const end =
+        parsedRange.kind === 'partial'
+          ? parsedRange.end
+          : Math.min(fileSize - 1, DEFAULT_VIDEO_CHUNK_BYTES - 1);
+      const chunkSize = end - start + 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Content-Length': chunkSize,
+        'Content-Type': contentType,
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(videoPath, { start, end });
+      res.on('close', () => stream.destroy());
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).end();
+        } else {
+          res.end();
+        }
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Length': fileSize,
       'Content-Type': contentType,
     });
     if (req.method === 'HEAD') {
       res.end();
       return;
     }
-    const stream = fs.createReadStream(videoPath, { start, end });
+    const stream = fs.createReadStream(videoPath);
     res.on('close', () => stream.destroy());
     stream.on('error', () => {
       if (!res.headersSent) {
@@ -1040,24 +1093,75 @@ app.get('/api/videos/stream', (req, res) => {
     return;
   }
 
-  res.writeHead(200, {
-    'Content-Length': fileSize,
-    'Content-Type': contentType,
-  });
+  // Serverless CDN-backed masked vault streaming
+  if (!vaultEntry) {
+    res.status(404).json({ error: 'Video file missing on server.' });
+    return;
+  }
+  const fileSize = vaultEntry.byteLength;
+  const parsedRange = parseHttpRangeHeader(req.headers.range, fileSize);
+  if (parsedRange.kind === 'invalid') {
+    res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+    return;
+  }
+
+  const start = parsedRange.kind === 'partial' ? parsedRange.start : 0;
+  const end =
+    parsedRange.kind === 'partial'
+      ? parsedRange.end
+      : Math.min(fileSize - 1, DEFAULT_VIDEO_CHUNK_BYTES - 1);
+  const chunkSize = end - start + 1;
+
   if (req.method === 'HEAD') {
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Content-Length': chunkSize,
+      'Content-Type': vaultEntry.contentType,
+    });
     res.end();
     return;
   }
-  const stream = fs.createReadStream(videoPath);
-  res.on('close', () => stream.destroy());
-  stream.on('error', () => {
+
+  const assetUrl = buildSameOriginAssetUrl(req, vaultEntry.publicPath);
+  if (!assetUrl) {
+    res.status(500).json({ error: 'Unable to resolve media origin.' });
+    return;
+  }
+
+  try {
+    const upstreamHeaders: Record<string, string> = {
+      Range: `bytes=${start}-${end}`,
+    };
+    if (process.env.VERCEL_AUTOMATION_BYPASS_SECRET) {
+      upstreamHeaders['x-vercel-protection-bypass'] = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
+    }
+
+    const upstream = await fetch(assetUrl, { headers: upstreamHeaders });
+    if (upstream.status !== 206 && upstream.status !== 200) {
+      res.status(502).json({ error: 'Unable to retrieve protected video segment.' });
+      return;
+    }
+
+    const rawBuf = new Uint8Array(await upstream.arrayBuffer());
+    const sliced =
+      upstream.status === 200 && rawBuf.length > chunkSize
+        ? rawBuf.subarray(start, end + 1)
+        : rawBuf;
+    const unmasked = unmaskVaultBuffer(sliced, start);
+
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${start + unmasked.length - 1}/${fileSize}`,
+      'Content-Length': unmasked.length,
+      'Content-Type': vaultEntry.contentType,
+    });
+    res.end(unmasked);
+  } catch {
     if (!res.headersSent) {
-      res.status(500).end();
+      res.status(502).json({ error: 'Protected video stream timed out. Please retry.' });
     } else {
       res.end();
     }
-  });
-  stream.pipe(res);
+  }
 });
 
 app.post('/api/lessons/:lessonId/progress', requireAuth, (req: AuthenticatedRequest, res) => {

@@ -5,7 +5,7 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.ts": {
-      "includeFiles": "{server_assets/**,src/server/**,src/lib/**,public/assets/aistudio/**}"
+      "maxDuration": 30
     }
   },
   "rewrites": [

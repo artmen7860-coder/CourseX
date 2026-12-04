@@ -23,6 +23,11 @@ import {
   filterPublicCourses,
   PUBLIC_ONLY_COURSE_SLUG,
 } from './courseRules';
+import {
+  getBundledMediaVaultEntry,
+  hasBundledMediaFallback,
+  unmaskVaultBuffer,
+} from '../server/bundledMediaVault';
 
 test('UPI constants match required CourseX famX defaults', () => {
   assert.equal(UPI_ID, '8930773885@fam');
@@ -195,5 +200,21 @@ test('filterPublicCourses hides other courses when public_visible_course_slug is
     [1, 14],
   );
 });
+
+test('bundledMediaVault identifies AI Animation vault fallback and unmasks arbitrary range offsets', () => {
+  assert.equal(hasBundledMediaFallback('ai-animation-free-hindi.mp4'), true);
+  assert.equal(hasBundledMediaFallback('../ai-animation-free-hindi.mp4'), true);
+  assert.equal(hasBundledMediaFallback('nonexistent.mp4'), false);
+  const entry = getBundledMediaVaultEntry('ai-animation-free-hindi.mp4');
+  assert.ok(entry);
+  assert.equal(entry.publicPath, '/assets/vault/ai-animation-free-hindi.cxv');
+  assert.equal(entry.byteLength, 37197488);
+
+  const sample = Buffer.from('ftypisom-test-chunk-payload');
+  const maskedAtZero = unmaskVaultBuffer(sample, 1024);
+  const unmaskedAtOffset = unmaskVaultBuffer(maskedAtZero, 1024);
+  assert.equal(unmaskedAtOffset.toString('utf8'), sample.toString('utf8'));
+});
+
 
 
