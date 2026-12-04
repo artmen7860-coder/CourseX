@@ -140,19 +140,11 @@ export function HomePage() {
   );
 
   const exploreCategories = useMemo(() => {
-    const ordered = [
-      'All',
-      'AI Content Creation',
-      'YouTube Growth',
-      'Instagram Growth',
-      'Video Editing',
-      'AI Learning',
-    ];
-    const extras = new Set<string>();
+    const set = new Set<string>(['All']);
     allCatalogCourses.forEach((c) => {
-      if (c.category && !ordered.includes(c.category)) extras.add(c.category);
+      if (c.category) set.add(c.category);
     });
-    return [...ordered, ...Array.from(extras)];
+    return Array.from(set);
   }, [allCatalogCourses]);
 
   const exploreFiltered = useMemo(() => {
@@ -440,14 +432,15 @@ export function HomePage() {
       </section>
 
       {/* 5, 6, 7, 8. Creator & AI Learning Skill Track Sections */}
-      {TRACK_SECTIONS.map((track, idx) => {
-        const Icon = track.icon;
-        const trackCourses = allCatalogCourses.filter(
-          (c) =>
-            c.category === track.category ||
-            (track.id === 'ai-learning' && c.category === 'AI Content Creation'),
-        );
-        if (!loading && trackCourses.length === 0) return null;
+      {allCatalogCourses.length > 1 &&
+        TRACK_SECTIONS.map((track, idx) => {
+          const Icon = track.icon;
+          const trackCourses = allCatalogCourses.filter(
+            (c) =>
+              c.category === track.category ||
+              (track.id === 'ai-learning' && c.category === 'AI Content Creation'),
+          );
+          if (!loading && trackCourses.length === 0) return null;
 
         return (
           <section

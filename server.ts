@@ -7,7 +7,6 @@ import express from 'express';
 import fs from 'node:fs';
 import multer from 'multer';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
 import {
   calculateCourseProgress,
   canPublishCourse,
@@ -15,9 +14,11 @@ import {
   canWatchLesson,
   DEFAULT_COURSE_PRICE_INR,
   FAMX_QR_IMAGE_PATH,
+  filterPublicCourses,
   isValidVideoMagicHeader,
   parseHttpRangeHeader,
   parseLessonCaptions,
+  PUBLIC_ONLY_COURSE_SLUG,
   slugifyTitle,
   UPI_ID,
   validateUpiTransactionId,
@@ -39,7 +40,9 @@ import {
   db,
   getSiteSettings,
   initDatabase,
+  IS_SERVERLESS,
   resolveConfinedPath,
+  resolveLessonVideoPath,
   SCREENSHOTS_DIR,
   THUMBNAILS_DIR,
   VIDEOS_DIR,
@@ -50,13 +53,21 @@ initDatabase();
 
 const SEEDED_HINDI_SLUGS = new Set(HINDI_COURSES_SEED.map((c) => c.slug));
 
+function getPublicVisibleCourseSlug(): string {
+  const settings = getSiteSettings();
+  if (Object.prototype.hasOwnProperty.call(settings, 'public_visible_course_slug')) {
+    return (settings.public_visible_course_slug || '').trim();
+  }
+  return PUBLIC_ONLY_COURSE_SLUG;
+}
+
 function verifyCoursePublishReadiness(courseId: number) {
   const lessons = db
     .prepare('SELECT id, video_filename, video_status FROM lessons WHERE course_id = ?')
     .all(courseId) as Array<{ id: number; video_filename: string; video_status: string }>;
 
   const verifiedLessons = lessons.map((l) => {
-    const resolved = l.video_filename ? resolveConfinedPath(VIDEOS_DIR, l.video_filename) : null;
+    const resolved = l.video_filename ? resolveLessonVideoPath(l.video_filename) : null;
     const fileExists = Boolean(resolved && fs.existsSync(resolved) && fs.statSync(resolved).size > 0);
     return {
       video_filename: fileExists ? l.video_filename : '',
@@ -407,7 +418,13 @@ app.get('/api/courses', attachOptionalAuth, (req: AuthenticatedRequest, res) => 
     enrolledCourseIds = new Set(enrolled.map((e) => e.course_id));
   }
 
-  const filtered = courses
+  const publicOnlySlug = getPublicVisibleCourseSlug();
+  const visibleRows = filterPublicCourses(
+    courses as Array<Record<string, unknown> & { slug: string }>,
+    publicOnlySlug,
+  );
+
+  const filtered = visibleRows
     .filter((c) => {
       if (featured && Number(c.is_featured) !== 1) return false;
       if (category && category !== 'All' && String(c.category) !== category) return false;
@@ -431,6 +448,12 @@ app.get('/api/courses', attachOptionalAuth, (req: AuthenticatedRequest, res) => 
 
 // Upcoming seeded Hindi curriculum tracks awaiting real MP4 video upload (never leaks private admin Drafts)
 app.get('/api/courses/roadmap', (_req, res) => {
+  const publicOnlySlug = getPublicVisibleCourseSlug();
+  if (publicOnlySlug) {
+    res.json({ courses: [] });
+    return;
+  }
+
   const courses = db
     .prepare(
       `SELECT
@@ -473,6 +496,12 @@ app.get('/api/courses/:slug', attachOptionalAuth, (req: AuthenticatedRequest, re
     .get(req.params.slug) as Record<string, unknown> | undefined;
 
   if (!course) {
+    res.status(404).json({ error: 'Course not found.' });
+    return;
+  }
+
+  const publicOnlySlug = getPublicVisibleCourseSlug();
+  if (publicOnlySlug && String(course.slug) !== publicOnlySlug && req.authUser?.role !== 'admin') {
     res.status(404).json({ error: 'Course not found.' });
     return;
   }
@@ -867,7 +896,7 @@ app.get('/api/lessons/:lessonId/playback', requireAuth, (req: AuthenticatedReque
     return;
   }
 
-  const videoPath = lesson.video_filename ? resolveConfinedPath(VIDEOS_DIR, lesson.video_filename) : null;
+  const videoPath = lesson.video_filename ? resolveLessonVideoPath(lesson.video_filename) : null;
   if (
     lesson.video_status !== 'ready' ||
     !videoPath ||
@@ -951,7 +980,7 @@ app.get('/api/videos/stream', (req, res) => {
     return;
   }
 
-  const videoPath = lesson.video_filename ? resolveConfinedPath(VIDEOS_DIR, lesson.video_filename) : null;
+  const videoPath = lesson.video_filename ? resolveLessonVideoPath(lesson.video_filename) : null;
   if (lesson.video_status !== 'ready' || !videoPath || !fs.existsSync(videoPath)) {
     res.status(404).json({ error: 'Video file missing on server.' });
     return;
@@ -2155,13 +2184,14 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   const port = Number(process.env.PORT || 3000);
 
-  if (!isProd) {
+  if (!isProd && !IS_SERVERLESS) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!IS_SERVERLESS) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
@@ -2174,4 +2204,9 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!IS_SERVERLESS) {
+  startServer();
+}
+
+export default app;
+

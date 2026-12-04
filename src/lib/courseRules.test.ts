@@ -20,6 +20,8 @@ import {
   isValidVideoMagicHeader,
   parseHttpRangeHeader,
   sortCatalogCourses,
+  filterPublicCourses,
+  PUBLIC_ONLY_COURSE_SLUG,
 } from './courseRules';
 
 test('UPI constants match required CourseX famX defaults', () => {
@@ -178,4 +180,20 @@ test('sortCatalogCourses keeps pinned course at the very top even when newer fea
     [14, 99, 1, 100],
   );
 });
+
+test('filterPublicCourses hides other courses when public_visible_course_slug is active and preserves all when cleared', () => {
+  const allCourses = [
+    { id: 1, slug: 'fullstack-web-engineering-react-node' },
+    { id: 14, slug: PUBLIC_ONLY_COURSE_SLUG },
+  ];
+  assert.deepEqual(
+    filterPublicCourses(allCourses, PUBLIC_ONLY_COURSE_SLUG).map((c) => c.id),
+    [14],
+  );
+  assert.deepEqual(
+    filterPublicCourses(allCourses, '').map((c) => c.id),
+    [1, 14],
+  );
+});
+
 

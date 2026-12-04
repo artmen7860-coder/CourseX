@@ -2,17 +2,32 @@ import Database from 'better-sqlite3';
 import bcrypt from 'bcryptjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   DEFAULT_COURSE_PRICE_INR,
   FAMX_QR_IMAGE_PATH,
+  PUBLIC_ONLY_COURSE_SLUG,
   UPI_ID,
 } from '../lib/courseRules.ts';
 import { HINDI_COURSES_SEED } from './hindiCoursesSeed.ts';
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
-export const STORAGE_DIR = path.resolve(process.cwd(), 'storage');
+export const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+export const DATA_DIR = process.env.COURSEX_DATA_DIR
+  ? path.resolve(process.env.COURSEX_DATA_DIR)
+  : IS_SERVERLESS
+    ? path.join(os.tmpdir(), 'coursex-data')
+    : path.resolve(process.cwd(), 'data');
+
+export const STORAGE_DIR = process.env.COURSEX_STORAGE_DIR
+  ? path.resolve(process.env.COURSEX_STORAGE_DIR)
+  : IS_SERVERLESS
+    ? path.join(os.tmpdir(), 'coursex-storage')
+    : path.resolve(process.cwd(), 'storage');
+
 export const VIDEOS_DIR = path.resolve(STORAGE_DIR, 'videos');
+export const BUNDLED_VIDEOS_DIR = path.resolve(process.cwd(), 'server_assets', 'videos');
 export const SCREENSHOTS_DIR = path.resolve(STORAGE_DIR, 'screenshots');
 export const THUMBNAILS_DIR = path.resolve(STORAGE_DIR, 'thumbnails');
 
@@ -30,6 +45,18 @@ export function resolveConfinedPath(baseDir: string, unsafeFilename: string): st
     return null;
   }
   return resolved;
+}
+
+export function resolveLessonVideoPath(unsafeFilename: string): string | null {
+  const storageCandidate = resolveConfinedPath(VIDEOS_DIR, unsafeFilename);
+  if (storageCandidate && fs.existsSync(storageCandidate) && fs.statSync(storageCandidate).size > 0) {
+    return storageCandidate;
+  }
+  const bundledCandidate = resolveConfinedPath(BUNDLED_VIDEOS_DIR, unsafeFilename);
+  if (bundledCandidate && fs.existsSync(bundledCandidate) && fs.statSync(bundledCandidate).size > 0) {
+    return bundledCandidate;
+  }
+  return null;
 }
 
 const DB_PATH = path.resolve(DATA_DIR, 'coursex.db');
@@ -196,6 +223,7 @@ function ensureSeedSettings(): void {
       'CourseX was built to make practical, studio-grade technical and creative education accessible to every learner across India. Each course focuses on clear, hands-on video lessons without inflated pricing.',
     payment_instructions:
       'Scan the famX QR code using any UPI app (FamPay, GPay, PhonePe, Paytm) or copy the UPI ID 8930773885@fam. Pay ₹50, upload your payment screenshot, and enter your 12-digit UPI Transaction ID / UTR below. Access unlocks immediately once verified by our admin team.',
+    public_visible_course_slug: PUBLIC_ONLY_COURSE_SLUG,
   };
 
   const insertSetting = db.prepare(`
@@ -213,6 +241,7 @@ function ensureSeedSettings(): void {
 }
 
 function generateSeedVideo(filename: string, colorHex: string, frequencyHz: number): void {
+  if (IS_SERVERLESS) return;
   const outPath = resolveConfinedPath(VIDEOS_DIR, filename);
   if (!outPath || fs.existsSync(outPath)) return;
 
@@ -611,17 +640,20 @@ function ensureAiAnimationCourseSeed(): void {
     'media',
     'step_340_media_0.mp4',
   );
+  const bundledVideoPath = resolveConfinedPath(BUNDLED_VIDEOS_DIR, vaultFilename);
   const privatePath = resolveConfinedPath(VIDEOS_DIR, vaultFilename);
 
   if (privatePath && (!fs.existsSync(privatePath) || fs.statSync(privatePath).size === 0)) {
-    if (fs.existsSync(legacyPublicPath) && fs.statSync(legacyPublicPath).size > 0) {
+    if (bundledVideoPath && fs.existsSync(bundledVideoPath) && fs.statSync(bundledVideoPath).size > 0) {
+      fs.copyFileSync(bundledVideoPath, privatePath);
+    } else if (fs.existsSync(legacyPublicPath) && fs.statSync(legacyPublicPath).size > 0) {
       fs.copyFileSync(legacyPublicPath, privatePath);
       fs.unlinkSync(legacyPublicPath);
     } else if (fs.existsSync(artifactBackupPath) && fs.statSync(artifactBackupPath).size > 0) {
       fs.copyFileSync(artifactBackupPath, privatePath);
     }
 
-    if (fs.existsSync(privatePath) && fs.statSync(privatePath).size > 0) {
+    if (!IS_SERVERLESS && fs.existsSync(privatePath) && fs.statSync(privatePath).size > 0) {
       const faststartTmp = `${privatePath}.faststart.mp4`;
       try {
         execFileSync(
@@ -644,7 +676,7 @@ function ensureAiAnimationCourseSeed(): void {
     }
   }
 
-  const videoReady = Boolean(privatePath && fs.existsSync(privatePath) && fs.statSync(privatePath).size > 0);
+  const videoReady = Boolean(resolveLessonVideoPath(vaultFilename));
   const existing = db
     .prepare('SELECT id, thumbnail_url, is_featured, is_pinned, is_published FROM courses WHERE slug = ?')
     .get(targetSlug) as

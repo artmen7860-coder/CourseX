@@ -1,6 +1,7 @@
 export const UPI_ID = '8930773885@fam';
 export const DEFAULT_COURSE_PRICE_INR = 50;
 export const FAMX_QR_IMAGE_PATH = '/assets/aistudio/Screenshot_2026-12-01-11-15-13-63_969fab73.jpg';
+export const PUBLIC_ONLY_COURSE_SLUG = 'ai-animation-video-kaise-banaye-bilkul-free';
 
 export type UserRole = 'student' | 'admin';
 export type PaymentStatus = 'pending' | 'approved' | 'rejected';
@@ -343,4 +344,14 @@ export function sortCatalogCourses<T extends SortableCourseItem>(courses: T[]): 
     return Number(b.id) - Number(a.id);
   });
 }
+
+export function filterPublicCourses<T extends { slug: string }>(
+  courses: T[],
+  onlyVisibleSlug?: string | null,
+): T[] {
+  const cleanSlug = (onlyVisibleSlug || '').trim();
+  if (!cleanSlug) return [...courses];
+  return courses.filter((course) => course.slug === cleanSlug);
+}
+
 
