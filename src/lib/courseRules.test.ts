@@ -19,6 +19,7 @@ import {
   parseLessonCaptions,
   isValidVideoMagicHeader,
   parseHttpRangeHeader,
+  sortCatalogCourses,
 } from './courseRules';
 
 test('UPI constants match required CourseX famX defaults', () => {
@@ -163,3 +164,18 @@ test('parseHttpRangeHeader parses open-ended, bounded, suffix, and invalid range
   assert.deepEqual(parseHttpRangeHeader('bytes=500-100', size, chunk), { kind: 'invalid' });
   assert.deepEqual(parseHttpRangeHeader('bytes=abc-def', size, chunk), { kind: 'invalid' });
 });
+
+test('sortCatalogCourses keeps pinned course at the very top even when newer featured courses are added', () => {
+  const courses = [
+    { id: 1, is_pinned: false, is_featured: true, created_at: '2026-12-01 00:00:00' },
+    { id: 14, is_pinned: true, is_featured: true, created_at: '2026-12-02 00:00:00' },
+    { id: 99, is_pinned: false, is_featured: true, created_at: '2026-12-10 00:00:00' },
+    { id: 100, is_pinned: false, is_featured: false, created_at: '2026-12-11 00:00:00' },
+  ];
+  const sorted = sortCatalogCourses(courses);
+  assert.deepEqual(
+    sorted.map((c) => c.id),
+    [14, 99, 1, 100],
+  );
+});
+

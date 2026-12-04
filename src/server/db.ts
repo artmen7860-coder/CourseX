@@ -43,6 +43,9 @@ function runNonDestructiveMigrations(): void {
   if (!courseColNames.has('language')) {
     db.exec(`ALTER TABLE courses ADD COLUMN language TEXT NOT NULL DEFAULT 'English'`);
   }
+  if (!courseColNames.has('is_pinned')) {
+    db.exec(`ALTER TABLE courses ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`);
+  }
 
   const lessonCols = db.prepare('PRAGMA table_info(lessons)').all() as Array<{ name: string }>;
   const lessonColNames = new Set(lessonCols.map((c) => c.name));
@@ -95,6 +98,7 @@ export function initDatabase(): void {
       price_inr INTEGER NOT NULL DEFAULT 50,
       thumbnail_url TEXT NOT NULL,
       is_featured INTEGER NOT NULL DEFAULT 0,
+      is_pinned INTEGER NOT NULL DEFAULT 0,
       is_published INTEGER NOT NULL DEFAULT 1,
       what_you_learn TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -596,29 +600,97 @@ function ensureAiAnimationCourseSeed(): void {
     'aistudio',
     'VID_20261202_225011_815_bsl_4270c265.mp4',
   );
+  const artifactBackupPath = path.resolve(
+    process.cwd(),
+    '.aistudio',
+    'artifacts',
+    'brain',
+    'b1e208c0-a882-4c82-8d6c-255dbc9f7725',
+    '.system_generated',
+    'logs',
+    'media',
+    'step_340_media_0.mp4',
+  );
   const privatePath = resolveConfinedPath(VIDEOS_DIR, vaultFilename);
 
-  if (privatePath && !fs.existsSync(privatePath) && fs.existsSync(legacyPublicPath)) {
-    fs.copyFileSync(legacyPublicPath, privatePath);
-    fs.unlinkSync(legacyPublicPath);
+  if (privatePath && (!fs.existsSync(privatePath) || fs.statSync(privatePath).size === 0)) {
+    if (fs.existsSync(legacyPublicPath) && fs.statSync(legacyPublicPath).size > 0) {
+      fs.copyFileSync(legacyPublicPath, privatePath);
+      fs.unlinkSync(legacyPublicPath);
+    } else if (fs.existsSync(artifactBackupPath) && fs.statSync(artifactBackupPath).size > 0) {
+      fs.copyFileSync(artifactBackupPath, privatePath);
+    }
+
+    if (fs.existsSync(privatePath) && fs.statSync(privatePath).size > 0) {
+      const faststartTmp = `${privatePath}.faststart.mp4`;
+      try {
+        execFileSync(
+          'ffmpeg',
+          ['-y', '-i', privatePath, '-c', 'copy', '-movflags', '+faststart', faststartTmp],
+          { stdio: 'ignore', timeout: 30_000 },
+        );
+        if (fs.existsSync(faststartTmp) && fs.statSync(faststartTmp).size > 0) {
+          fs.renameSync(faststartTmp, privatePath);
+        }
+      } catch {
+        if (fs.existsSync(faststartTmp)) {
+          try {
+            fs.unlinkSync(faststartTmp);
+          } catch {
+            // keep copied MP4 if remux is unavailable
+          }
+        }
+      }
+    }
   }
 
   const videoReady = Boolean(privatePath && fs.existsSync(privatePath) && fs.statSync(privatePath).size > 0);
-  const existing = db.prepare('SELECT id, thumbnail_url FROM courses WHERE slug = ?').get(targetSlug) as
-    | { id: number; thumbnail_url: string }
+  const existing = db
+    .prepare('SELECT id, thumbnail_url, is_featured, is_pinned, is_published FROM courses WHERE slug = ?')
+    .get(targetSlug) as
+    | { id: number; thumbnail_url: string; is_featured: number; is_pinned: number; is_published: number }
     | undefined;
   if (existing) {
-    if (!existing.thumbnail_url || existing.thumbnail_url === legacySvgThumbnail) {
-      db.prepare(`UPDATE courses SET thumbnail_url = ?, updated_at = datetime('now') WHERE id = ?`).run(
-        uploadedThumbnailUrl,
+    const needsThumbFix = !existing.thumbnail_url || existing.thumbnail_url === legacySvgThumbnail;
+    const missingVideoLessons = db
+      .prepare(
+        `SELECT id FROM lessons
+         WHERE course_id = ? AND (COALESCE(TRIM(video_filename), '') = '' OR video_status = 'pending_upload')`,
+      )
+      .all(existing.id) as Array<{ id: number }>;
+
+    const tx = db.transaction(() => {
+      db.prepare(
+        `UPDATE courses
+         SET is_featured = 1,
+             is_pinned = 1,
+             thumbnail_url = ?,
+             is_published = CASE WHEN ? = 1 AND ? > 0 THEN 1 ELSE is_published END,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+      ).run(
+        needsThumbFix ? uploadedThumbnailUrl : existing.thumbnail_url,
+        videoReady ? 1 : 0,
+        missingVideoLessons.length,
         existing.id,
       );
-    }
-    db.prepare(
-      `UPDATE lessons
-       SET thumbnail_url = ?
-       WHERE course_id = ? AND (COALESCE(TRIM(thumbnail_url), '') = '' OR thumbnail_url = ?)`,
-    ).run(uploadedThumbnailUrl, existing.id, legacySvgThumbnail);
+
+      db.prepare(
+        `UPDATE lessons
+         SET thumbnail_url = ?
+         WHERE course_id = ? AND (COALESCE(TRIM(thumbnail_url), '') = '' OR thumbnail_url = ?)`,
+      ).run(uploadedThumbnailUrl, existing.id, legacySvgThumbnail);
+
+      if (videoReady && missingVideoLessons.length > 0) {
+        db.prepare(
+          `UPDATE lessons
+           SET video_filename = ?,
+               video_status = 'ready'
+           WHERE course_id = ? AND (COALESCE(TRIM(video_filename), '') = '' OR video_status = 'pending_upload')`,
+        ).run(vaultFilename, existing.id);
+      }
+    });
+    tx();
     return;
   }
 
@@ -638,8 +710,8 @@ function ensureAiAnimationCourseSeed(): void {
       .prepare(
         `INSERT INTO courses (
           slug, title, subtitle, description, category, level, language, instructor_name,
-          price_inr, thumbnail_url, is_featured, is_published, what_you_learn
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          price_inr, thumbnail_url, is_featured, is_pinned, is_published, what_you_learn
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         targetSlug,
@@ -652,6 +724,7 @@ function ensureAiAnimationCourseSeed(): void {
         'CourseX AI Studio',
         DEFAULT_COURSE_PRICE_INR,
         uploadedThumbnailUrl,
+        1,
         1,
         videoReady ? 1 : 0,
         JSON.stringify(whatYouLearn),

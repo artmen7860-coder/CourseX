@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowRight, BookOpen, CheckCircle2, Clock, Film } from 'lucide-react';
+import { ArrowRight, BookOpen, CheckCircle2, Clock, Film, Pin } from 'lucide-react';
 import { formatDuration, formatInr } from '../lib/courseRules';
 import type { CourseSummary } from '../types/coursex';
 import { useAuth } from '../context/AuthContext';
@@ -53,6 +53,17 @@ export function CourseCard({ course }: { course: CourseSummary }) {
       </a>
 
       <div className="flex flex-1 flex-col p-5">
+        {course.is_pinned && (
+          <div className="mb-2 flex items-center gap-1.5">
+            <span
+              data-testid="pinned-course-badge"
+              className="inline-flex items-center gap-1 rounded border border-[#A855F7]/50 bg-[#7C3AED]/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#E9D5FF]"
+            >
+              <Pin className="h-2.5 w-2.5" />
+              PINNED · FEATURED
+            </span>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
           <span className="font-semibold text-[#38BDF8]">{course.category}</span>
           {course.language && (

@@ -19,7 +19,7 @@ import {
 import { CourseCard } from '../components/CourseCard';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
-import { formatInr } from '../lib/courseRules';
+import { formatInr, sortCatalogCourses } from '../lib/courseRules';
 import type { CourseSummary } from '../types/coursex';
 
 const FAQ_ITEMS = [
@@ -129,9 +129,14 @@ export function HomePage() {
     };
   }, []);
 
+  const orderedPublishedCourses = useMemo(
+    () => sortCatalogCourses(publishedCourses),
+    [publishedCourses],
+  );
+
   const allCatalogCourses = useMemo(
-    () => [...publishedCourses, ...roadmapCourses],
-    [publishedCourses, roadmapCourses],
+    () => sortCatalogCourses([...orderedPublishedCourses, ...roadmapCourses]),
+    [orderedPublishedCourses, roadmapCourses],
   );
 
   const exploreCategories = useMemo(() => {
@@ -163,13 +168,17 @@ export function HomePage() {
   }, [allCatalogCourses, exploreCategory, exploreQuery]);
 
   const popularCourses = useMemo(() => {
-    const featured = publishedCourses.filter((c) => c.is_featured);
-    const list = featured.length > 0 ? featured : publishedCourses;
+    const featured = orderedPublishedCourses.filter((c) => c.is_featured || c.is_pinned);
+    const list = featured.length > 0 ? featured : orderedPublishedCourses;
     return list.slice(0, 3);
-  }, [publishedCourses]);
+  }, [orderedPublishedCourses]);
 
   const newlyAddedCourses = useMemo(() => {
-    const sorted = [...allCatalogCourses].sort((a, b) => b.id - a.id);
+    const sorted = [...allCatalogCourses].sort((a, b) => {
+      const pinDiff = Number(Boolean(b.is_pinned)) - Number(Boolean(a.is_pinned));
+      if (pinDiff !== 0) return pinDiff;
+      return b.id - a.id;
+    });
     return sorted.slice(0, 3);
   }, [allCatalogCourses]);
 

@@ -387,7 +387,7 @@ app.get('/api/courses', attachOptionalAuth, (req: AuthenticatedRequest, res) => 
     .prepare(
       `SELECT
         c.id, c.slug, c.title, c.subtitle, c.description, c.category, c.level, c.language,
-        c.instructor_name, c.price_inr, c.thumbnail_url, c.is_featured, c.is_published, c.created_at,
+        c.instructor_name, c.price_inr, c.thumbnail_url, c.is_featured, c.is_pinned, c.is_published, c.created_at,
         COUNT(l.id) AS lesson_count,
         SUM(CASE WHEN l.video_status = 'ready' AND COALESCE(TRIM(l.video_filename), '') != '' THEN 1 ELSE 0 END) AS ready_lesson_count,
         COALESCE(SUM(l.duration_seconds), 0) AS total_duration_seconds
@@ -395,7 +395,7 @@ app.get('/api/courses', attachOptionalAuth, (req: AuthenticatedRequest, res) => 
       LEFT JOIN lessons l ON l.course_id = c.id
       WHERE c.is_published = 1
       GROUP BY c.id
-      ORDER BY c.is_featured DESC, c.created_at DESC, c.id DESC`,
+      ORDER BY c.is_pinned DESC, c.is_featured DESC, c.created_at DESC, c.id DESC`,
     )
     .all() as Array<Record<string, unknown>>;
 
@@ -420,6 +420,7 @@ app.get('/api/courses', attachOptionalAuth, (req: AuthenticatedRequest, res) => 
     .map((c) => ({
       ...c,
       is_featured: Number(c.is_featured) === 1,
+      is_pinned: Number(c.is_pinned) === 1,
       is_published: Number(c.is_published) === 1,
       ready_lesson_count: Number(c.ready_lesson_count || 0),
       enrolled: req.authUser ? req.authUser.role === 'admin' || enrolledCourseIds.has(Number(c.id)) : false,
@@ -434,7 +435,7 @@ app.get('/api/courses/roadmap', (_req, res) => {
     .prepare(
       `SELECT
         c.id, c.slug, c.title, c.subtitle, c.description, c.category, c.level, c.language,
-        c.instructor_name, c.price_inr, c.thumbnail_url, c.is_featured, c.is_published, c.created_at,
+        c.instructor_name, c.price_inr, c.thumbnail_url, c.is_featured, c.is_pinned, c.is_published, c.created_at,
         COUNT(l.id) AS lesson_count,
         SUM(CASE WHEN l.video_status = 'ready' AND COALESCE(TRIM(l.video_filename), '') != '' THEN 1 ELSE 0 END) AS ready_lesson_count,
         COALESCE(SUM(l.duration_seconds), 0) AS total_duration_seconds
@@ -442,7 +443,7 @@ app.get('/api/courses/roadmap', (_req, res) => {
       LEFT JOIN lessons l ON l.course_id = c.id
       WHERE c.is_published = 0
       GROUP BY c.id
-      ORDER BY c.id ASC`,
+      ORDER BY c.is_pinned DESC, c.id ASC`,
     )
     .all() as Array<Record<string, unknown>>;
 
@@ -451,6 +452,7 @@ app.get('/api/courses/roadmap', (_req, res) => {
     .map((c) => ({
       ...c,
       is_featured: Number(c.is_featured) === 1,
+      is_pinned: Number(c.is_pinned) === 1,
       is_published: false,
       coming_soon: true,
       ready_lesson_count: Number(c.ready_lesson_count || 0),
@@ -464,7 +466,7 @@ app.get('/api/courses/:slug', attachOptionalAuth, (req: AuthenticatedRequest, re
   const course = db
     .prepare(
       `SELECT id, slug, title, subtitle, description, category, level, language,
-              instructor_name, price_inr, thumbnail_url, is_featured, is_published,
+              instructor_name, price_inr, thumbnail_url, is_featured, is_pinned, is_published,
               what_you_learn, created_at
        FROM courses WHERE slug = ?`,
     )
@@ -523,6 +525,7 @@ app.get('/api/courses/:slug', attachOptionalAuth, (req: AuthenticatedRequest, re
     course: {
       ...course,
       is_featured: Number(course.is_featured) === 1,
+      is_pinned: Number(course.is_pinned) === 1,
       is_published: isPublished,
       coming_soon: !isPublished,
       ready_lesson_count: readyLessonCount,
@@ -1291,7 +1294,7 @@ app.get('/api/admin/courses', requireAdmin, (_req, res) => {
               (SELECT COUNT(*) FROM payments p WHERE p.course_id = c.id AND p.status = 'approved') AS sales_count,
               (SELECT COALESCE(SUM(p.amount_inr), 0) FROM payments p WHERE p.course_id = c.id AND p.status = 'approved') AS sales_revenue_inr
        FROM courses c
-       ORDER BY c.id DESC`,
+       ORDER BY c.is_pinned DESC, c.id DESC`,
     )
     .all() as Array<Record<string, unknown>>;
 
@@ -1306,6 +1309,7 @@ app.get('/api/admin/courses', requireAdmin, (_req, res) => {
       return {
         ...r,
         is_featured: Number(r.is_featured) === 1,
+        is_pinned: Number(r.is_pinned) === 1,
         is_published: Number(r.is_published) === 1,
         lesson_count: Number(r.lesson_count || 0),
         ready_lesson_count: Number(r.ready_lesson_count || 0),
@@ -1456,6 +1460,12 @@ app.put(
           ? 1
           : 0
         : Number(existing.is_featured);
+    const isPinned =
+      req.body?.isPinned !== undefined
+        ? req.body.isPinned === 'true' || req.body.isPinned === true || req.body.isPinned === 1
+          ? 1
+          : 0
+        : Number(existing.is_pinned || 0);
     const isPublished =
       req.body?.isPublished !== undefined
         ? req.body.isPublished === 'true' ||
@@ -1509,7 +1519,7 @@ app.put(
     db.prepare(
       `UPDATE courses SET
         title = ?, subtitle = ?, description = ?, category = ?, level = ?, language = ?,
-        instructor_name = ?, price_inr = ?, thumbnail_url = ?, is_featured = ?,
+        instructor_name = ?, price_inr = ?, thumbnail_url = ?, is_featured = ?, is_pinned = ?,
         is_published = ?, what_you_learn = ?, updated_at = datetime('now')
        WHERE id = ?`,
     ).run(
@@ -1523,6 +1533,7 @@ app.put(
       priceInr,
       thumbnailUrl,
       isFeatured,
+      isPinned,
       isPublished,
       whatYouLearn,
       courseId,

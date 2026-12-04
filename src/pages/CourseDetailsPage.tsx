@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   Lock,
+  Pin,
   PlayCircle,
   ShieldCheck,
   User as UserIcon,
@@ -89,6 +90,15 @@ export function CourseDetailsPage({ slug }: { slug: string }) {
         <div className="lg:col-span-8 space-y-8">
           <div>
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+              {course.is_pinned && (
+                <span
+                  data-testid="pinned-course-badge"
+                  className="inline-flex items-center gap-1 rounded border border-[#A855F7]/50 bg-[#7C3AED]/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#E9D5FF]"
+                >
+                  <Pin className="h-2.5 w-2.5" />
+                  PINNED · FEATURED
+                </span>
+              )}
               <span className="font-semibold text-[#38BDF8]">{course.category}</span>
               {course.language && (
                 <>

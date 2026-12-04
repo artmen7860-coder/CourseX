@@ -321,3 +321,26 @@ export function parseHttpRangeHeader(
     chunkSize: safeMaxEnd - start + 1,
   };
 }
+
+export interface SortableCourseItem {
+  id: number;
+  is_pinned?: boolean | number;
+  is_featured?: boolean | number;
+  created_at?: string;
+}
+
+export function sortCatalogCourses<T extends SortableCourseItem>(courses: T[]): T[] {
+  return [...courses].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.is_pinned)) - Number(Boolean(a.is_pinned));
+    if (pinDiff !== 0) return pinDiff;
+
+    const featDiff = Number(Boolean(b.is_featured)) - Number(Boolean(a.is_featured));
+    if (featDiff !== 0) return featDiff;
+
+    const dateDiff = String(b.created_at || '').localeCompare(String(a.created_at || ''));
+    if (dateDiff !== 0) return dateDiff;
+
+    return Number(b.id) - Number(a.id);
+  });
+}
+

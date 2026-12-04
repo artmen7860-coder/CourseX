@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import { CourseCard } from '../components/CourseCard';
 import { apiRequest } from '../lib/api';
+import { sortCatalogCourses } from '../lib/courseRules';
 import type { CourseSummary } from '../types/coursex';
 
 export function CoursesPage() {
@@ -60,8 +61,14 @@ export function CoursesPage() {
     });
   };
 
-  const filteredLive = useMemo(() => filterList(publishedCourses), [publishedCourses, category, query]);
-  const filteredUpcoming = useMemo(() => filterList(roadmapCourses), [roadmapCourses, category, query]);
+  const filteredLive = useMemo(
+    () => sortCatalogCourses(filterList(publishedCourses)),
+    [publishedCourses, category, query],
+  );
+  const filteredUpcoming = useMemo(
+    () => sortCatalogCourses(filterList(roadmapCourses)),
+    [roadmapCourses, category, query],
+  );
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8 animate-page-enter space-y-12">

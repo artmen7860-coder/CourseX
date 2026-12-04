@@ -57,6 +57,7 @@ export interface CourseSummary {
   price_inr: number;
   thumbnail_url: string;
   is_featured: boolean;
+  is_pinned?: boolean;
   is_published?: boolean;
   coming_soon?: boolean;
   created_at: string;
